@@ -1,0 +1,364 @@
+#!/bin/bash
+# Runs as root on every boot of the spot VM (GCE startup-script).
+# Mounts the persistent /data disk, installs toolchains on first boot,
+# and installs the idle watchdog. Writes /run/spot/ready when done.
+set -euo pipefail
+# tee -p keeps logging to the file when the console pipe breaks (journald restarts).
+exec > >(tee -p -a /var/log/spot-startup.log) 2>&1
+echo "spot startup $(date -Is)"
+
+# Publish the SSH host keys as guest attributes on every boot; spot reads
+# them through the authenticated Compute API and pins them. The guest agent
+# only publishes keys it generates itself, on an instance's first boot.
+for f in /etc/ssh/ssh_host_*_key.pub; do
+  read -r type key _ < "$f"
+  curl -sf -X PUT -H Metadata-Flavor:Google --data "$key" \
+    "http://metadata.google.internal/computeMetadata/v1/instance/guest-attributes/hostkeys/$type" || echo "publish $type failed"
+done
+
+# The user owns sessions; the guest agent adds its SSH key from metadata.
+id spot >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo spot
+echo 'spot ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/spot
+
+# /data: worktrees, git mirrors, build caches and Docker data survive stop,
+# preemption and recreating the VM (the disk is not auto-deleted).
+dev=/dev/disk/by-id/google-data
+# Format only a disk that blkid positively reports as empty (exit 2), never
+# one it failed to read.
+if blkid -p "$dev" >/dev/null 2>&1; then :; else
+  rc=$?; if [ "$rc" -eq 2 ]; then mkfs.ext4 -q -m 0 -E lazy_itable_init=0,discard "$dev"; fi
+fi
+mkdir -p /data
+grep -q ' /data ' /etc/fstab || echo "$dev /data ext4 discard,defaults,nofail 0 2" >> /etc/fstab
+mountpoint -q /data || mount /data
+mkdir -p /data/git /data/work /data/cache /data/docker
+chown spot:spot /data/git /data/work /data/cache
+chmod 700 /data/git /data/work /data/cache
+
+install -d -o spot -g spot -m 700 /run/spot
+install -d -m 1777 /run/spot/jobs
+date +%s > /run/spot/last-active
+
+# Until this script reaches the end (and the idle watchdog is installed), a
+# failed install must not leave the VM running and billing.
+systemd-run --unit=spot-boot-deadline --on-active=45min /bin/systemctl poweroff
+
+version=4
+set -o pipefail
+if [[ $(cat /var/lib/spot/installed 2>/dev/null) != "$version" ]]; then
+  # needrestart would restart journald and the guest agent in the middle of this script.
+  export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
+  apt-get update -q
+  apt-get install -y -q git tmux build-essential python3 python3-venv jq unzip zstd ripgrep \
+    docker.io docker-compose-v2 docker-buildx protobuf-compiler gh
+  mkdir -p /etc/docker
+  echo '{"data-root":"/data/docker","log-opts":{"max-size":"20m","max-file":"2"}}' > /etc/docker/daemon.json
+  systemctl restart docker
+  usermod -aG docker spot
+
+  gover=$(curl -fsS 'https://go.dev/dl/?mode=json' | jq -r '.[0].version')
+  rm -rf /usr/local/go
+  curl -fsSL "https://go.dev/dl/$gover.linux-amd64.tar.gz" | tar -xz -C /usr/local
+
+  nodever=$(curl -fsS https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt | grep -o 'node-v[0-9.]*-linux-x64.tar.xz' | head -1)
+  rm -rf /opt/node && mkdir -p /opt/node
+  curl -fsSL "https://nodejs.org/dist/latest-v24.x/$nodever" | tar -xJ -C /opt/node --strip-components=1
+  PATH=/opt/node/bin:$PATH npm install -g --prefix /opt/node @openai/codex
+
+  sudo -u spot -H bash -c 'curl -fsSL https://claude.ai/install.sh | bash'
+  sudo -u spot -H bash -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash' || echo "agy install failed"
+
+  cat > /etc/sysctl.d/90-spot.conf <<'EOF'
+fs.inotify.max_user_watches=1048576
+fs.inotify.max_user_instances=1024
+EOF
+  sysctl --system >/dev/null
+  missing=""
+  for b in /usr/local/go/bin/go /opt/node/bin/node /opt/node/bin/codex /home/spot/.local/bin/claude /home/spot/.local/bin/agy \
+    /usr/bin/docker /usr/bin/tmux /usr/bin/gh /usr/bin/jq; do
+    [ -x "$b" ] || missing="$missing $b"
+  done
+  # Without the marker the next boot installs again.
+  if [ -z "$missing" ]; then mkdir -p /var/lib/spot && echo "$version" > /var/lib/spot/installed
+  else echo "install incomplete, missing:$missing"; fi
+fi
+
+# Remote forwards of the Mac's cua-driver socket replace a stale socket file.
+# Connections whose Mac side vanished (sleep, network loss) are dropped
+# after 45 seconds, and with them their forwards into the Mac.
+printf 'StreamLocalBindUnlink yes\nClientAliveInterval 15\nClientAliveCountMax 3\n' > /etc/ssh/sshd_config.d/00-spot.conf
+systemctl try-reload-or-restart ssh
+
+# The harnesses reach the Mac's desktop and browser through cua-driver: its
+# MCP server on the VM talks to the Mac's daemon socket, which an attached
+# spot terminal forwards to /run/spot/cua-driver.sock.
+sudo -u spot -H bash <<'EOF' || echo "cua-driver setup failed"
+set -e
+export PATH=/opt/node/bin:$HOME/.local/bin:$PATH
+# The installer registers a local driver (the VM has no desktop); point
+# every harness at the Mac's daemon instead, on every boot.
+# spot installs the Mac's version on connect; this is the first-boot default.
+[ -x ~/.local/bin/cua-driver ] || curl -fsSL https://cua.ai/driver/install.sh | CUA_DRIVER_NO_CONNECT=1 CUA_DRIVER_NO_TEST=1 bash
+cua=$HOME/.local/bin/cua-driver
+claude mcp remove -s user cua-driver >/dev/null 2>&1 || true
+claude mcp add -s user cua-driver -- "$cua" mcp --socket /run/spot/cua-driver.sock >/dev/null
+mkdir -p ~/.codex && touch ~/.codex/config.toml
+python3 - "$cua" <<'PY'
+import os, re, sys
+p = os.path.expanduser("~/.codex/config.toml")
+s = re.sub(r'\n*\[mcp_servers\.cua-driver\]\n(?:[^\[\n].*\n?)*', '\n', open(p).read())
+s = s.rstrip("\n") + '\n\n[mcp_servers.cua-driver]\ncommand = "%s"\nargs = ["mcp", "--socket", "/run/spot/cua-driver.sock"]\n' % sys.argv[1]
+open(p, "w").write(s.lstrip("\n"))
+PY
+mkdir -p ~/.gemini/config
+f=~/.gemini/config/mcp_config.json
+[ -s "$f" ] || echo '{}' > "$f"
+# Agent guidance: a separate browser profile unless the task needs the
+# user's own signed-in Chrome. Files that do not start with the marker are
+# the user's and stay untouched.
+guide='<!-- spot: managed -->
+# Browser on the Mac (cua-driver)
+
+For browser work, open pages in a separate driver-owned Chrome profile:
+`browser_prepare` with `allow_launch: true` and `profile: {"mode": "isolated_named", "name": "spot"}`.
+Use the user'"'"'s own signed-in Chrome profile (`strategy: {"kind": "existing_profile"}`) only when the task
+needs their logged-in sessions, and say why before attaching to it.
+Ports listening on this VM are forwarded to the Mac, so `http://localhost:<port>` works in that browser.'
+for g in ~/.claude/CLAUDE.md ~/.codex/AGENTS.md ~/.gemini/GEMINI.md; do
+  mkdir -p "$(dirname "$g")"
+  if [ ! -s "$g" ] || head -1 "$g" | grep -q '^<!-- spot: managed -->$'; then printf '%s\n' "$guide" > "$g"; fi
+done
+jq --arg c "$cua" '.mcpServers["cua-driver"] = {command: $c, args: ["mcp", "--socket", "/run/spot/cua-driver.sock"]}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+EOF
+
+# Environment for login shells (tmux sessions) and spot-exec (spot run).
+cat > /etc/profile.d/spot.sh <<'EOF'
+export PATH=/usr/local/go/bin:/data/cache/gopath/bin:/opt/node/bin:$HOME/.local/bin:$PATH
+export GOPATH=/data/cache/gopath GOMODCACHE=/data/cache/gomod GOCACHE=/data/cache/go-build
+# Without -trimpath Go keys its build cache by each package's absolute
+# directory, so every worktree would compile and store the repository again.
+export GOFLAGS=-trimpath
+export GOLANGCI_LINT_CACHE=/data/cache/golangci-lint npm_config_cache=/data/cache/npm
+[ -r /run/spot/gh-token ] && export GH_TOKEN=$(cat /run/spot/gh-token)
+EOF
+
+# Git asks for GitHub credentials with the token the Mac forwards into /run (RAM).
+git config --system credential.https://github.com.helper \
+  '!f() { test "$1" = get && echo username=x-access-token && echo "password=$(cat /run/spot/gh-token)"; }; f'
+
+cat > /usr/local/bin/spot-exec <<'EOF'
+#!/bin/bash
+# spot-exec DIR CMD...: run CMD in DIR with the spot environment, marked as a
+# job so the idle watchdog keeps the VM up while it runs.
+source /etc/profile.d/spot.sh
+dir=$1; shift
+echo "$dir" > "/run/spot/jobs/$$"
+trap 'rm -f /run/spot/jobs/$$' EXIT
+cd "$dir" || exit 1
+if [ $# -eq 1 ]; then bash -c "$1"; else "$@"; fi
+EOF
+chmod 755 /usr/local/bin/spot-exec
+
+cat > /usr/local/bin/spot-run <<'EOF'
+#!/bin/bash
+# spot-run MIRROR BASE COMMIT INCLUDES REL CMD...: runs CMD for spot run.
+# Claims the first free worktree slot of the checkout (BASE, BASE-2 ...
+# BASE-8) with flock and holds it until CMD ends, so overlapping runs never
+# share a worktree. Checks COMMIT out there, unpacks INCLUDES (a tar file,
+# or empty) and runs CMD in the subdirectory REL.
+set -euo pipefail
+m=$1 base=$2 commit=$3 inc=$4 rel=$5; shift 5
+mkdir -p "$(dirname "$base")"
+w=""
+for n in "" -2 -3 -4 -5 -6 -7 -8; do
+  exec 9>"$base$n.lock"
+  if flock -n 9; then w=$base$n; break; fi
+done
+[ -n "$w" ] || { echo "spot: all run worktrees of this checkout are busy" >&2; exit 75; }
+if [ -d "$w" ]; then
+  touch "$w"
+  git -C "$w" checkout -q --force --detach "$commit"
+  git -C "$w" clean -fdq
+else
+  git -C "$m" worktree add -q --detach "$w" "$commit"
+fi
+[ "$(git -C "$w" rev-parse HEAD)" = "$commit" ]
+if [ -n "$inc" ]; then tar -x -C "$w" -f "$inc"; rm -f "$inc"; fi
+exec /usr/local/bin/spot-exec "$w/$rel" "$@"
+EOF
+chmod 755 /usr/local/bin/spot-run
+
+cat > /usr/local/bin/spot-idle <<'EOF'
+#!/bin/bash
+# Powers the VM off (the instance becomes TERMINATED, disks stay) after
+# spot-idle-minutes without activity. Activity: a running spot-exec job,
+# tmux output or keystrokes, or load above 1.5.
+md() { curl -fsS -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/$1" 2>/dev/null; }
+log() { echo "$(date -Is) $*" >> /data/spot-idle.log; }
+idle=$(md instance/attributes/spot-idle-minutes); idle=${idle:-20}
+maxh=$(md instance/attributes/spot-max-hours); maxh=${maxh:-24}
+now=$(date +%s)
+up=$(cut -d. -f1 /proc/uptime)
+if [ -n "$(md project/attributes/spot-budget-exceeded)" ]; then
+  log "budget exceeded, powering off"; systemctl poweroff; exit
+fi
+reason=""
+for f in /run/spot/jobs/*; do
+  [ -e "$f" ] && kill -0 "${f##*/}" 2>/dev/null && reason="job ${f##*/}" && break
+  [ -e "$f" ] && rm -f "$f"
+done
+# Timestamps only move forward: a detaching client or a late tick must not
+# make the VM look idle for longer than it was.
+newest() { sort -n | tail -1; }
+keep_max() { v=$(printf '%s\n%s\n' "$(cat "$1" 2>/dev/null)" "$2" | grep . | newest); [ -n "$v" ] && echo "$v" > "$1"; }
+# Last keystroke from any attached terminal, remembered across detaches.
+keep_max /run/spot/last-key "$(sudo -u spot tmux list-clients -F '#{client_activity} #{client_created}' 2>/dev/null | awk '$1 > $2 {print $1}' | newest)"
+# A spot command from the Mac or a spot run job counts as someone being there.
+keep_max /run/spot/last-key "$(cat /run/spot/presence 2>/dev/null)"
+keep_max /run/spot/last-key "$(stat -c %Y /run/spot/jobs/* 2>/dev/null | newest)"
+last_key=$(cat /run/spot/last-key 2>/dev/null || echo $((now - up)))
+# A spot command from the Mac and the start or end of a spot run job count
+# as activity too (the jobs directory changes with each).
+keep_max /run/spot/last-active "$(cat /run/spot/presence 2>/dev/null)"
+keep_max /run/spot/last-active "$(stat -c %Y /run/spot/jobs 2>/dev/null)"
+# tmux output or input counts as activity at the time it happened.
+keep_max /run/spot/last-active "$({ sudo -u spot tmux list-windows -a -F '#{window_activity}'; sudo -u spot tmux list-clients -F '#{client_activity}'; } 2>/dev/null | newest)"
+load=$(cut -d' ' -f1 /proc/loadavg)
+[ -z "$reason" ] && awk "BEGIN{exit !($load > 1.5)}" && reason="load $load"
+# Safety net against anything that fakes activity forever: unattended work
+# may run for spot-max-hours after the last keystroke.
+if [ $((now - last_key)) -gt $((maxh * 3600)) ]; then
+  log "no keystroke for ${maxh}h, powering off"; systemctl poweroff; exit
+fi
+[ -n "$reason" ] && echo "$now" > /run/spot/last-active
+last=$(cat /run/spot/last-active 2>/dev/null || echo "$now")
+if [ $((now - last)) -ge $((idle * 60)) ]; then
+  log "idle ${idle}m, cleaning up and powering off"
+  /usr/local/bin/spot-prune idle
+  # A job may have started while pruning.
+  for f in /run/spot/jobs/*; do
+    [ -e "$f" ] && kill -0 "${f##*/}" 2>/dev/null && { log "job started while pruning, staying up"; exit; }
+  done
+  rm -f /run/spot/ready
+  systemctl poweroff
+fi
+EOF
+chmod 755 /usr/local/bin/spot-idle
+
+cat > /etc/systemd/system/spot-idle.service <<'EOF'
+[Unit]
+Description=spot idle watchdog
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/spot-idle
+EOF
+cat > /etc/systemd/system/spot-idle.timer <<'EOF'
+[Unit]
+Description=spot idle watchdog
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+[Install]
+WantedBy=timers.target
+EOF
+
+# Garbage-collects worktrees nobody will come back to. A session is removed
+# when its harness is not running and it holds nothing: no uncommitted
+# changes and no commits beyond its base. That applies right away when the
+# harness exited (the terminal closed before spot could clean up) and after
+# 7 days for stopped sessions. Sessions with work stay until `spot attach`
+# fetches it or `spot rm` discards it. `spot run` worktrees unused for 14 days
+# are removed.
+cat > /usr/local/bin/spot-gc <<'EOF'
+#!/bin/bash
+log() { logger -t spot-gc "$*"; }
+for state in /data/work/*/.spot/*.json; do
+  [ -e "$state" ] || continue
+  spotdir=$(dirname "$state"); repodir=$(dirname "$spotdir"); repo=$(basename "$repodir")
+  name=$(basename "$state" .json); w="$repodir/$name"; m="/data/git/$repo.git"
+  t=$(printf %s "$repo-$name" | tr -c 'A-Za-z0-9_-' _)
+  tmux has-session -t "=$t" 2>/dev/null && continue
+  if [ ! -e "$spotdir/$name.exit" ] && [ -z "$(find "$state" -mtime +7)" ]; then continue; fi
+  base=$(jq -r .base "$state") || continue
+  # Keep anything that holds work: commits on the branch or in the worktree,
+  # or changes; a failing git command counts as work.
+  keep=""
+  for br in "spot/$name" "spot/$name-head"; do
+    if b=$(git -C "$m" rev-parse -q --verify "refs/heads/$br"); then
+      n=$(git -C "$m" rev-list --count "$base..$b") && [ "$n" = 0 ] || keep=1
+    fi
+  done
+  [ -z "$keep" ] || continue
+  # The session may have been resumed during the checks.
+  tmux has-session -t "=$t" 2>/dev/null && continue
+  if [ ! -e "$spotdir/$name.exit" ] && [ -z "$(find "$state" -mtime +7)" ]; then continue; fi
+  if [ -d "$w" ]; then
+    st=$(git -C "$w" status --porcelain --untracked-files=all) && [ -z "$st" ] || continue
+    n=$(git -C "$w" rev-list --count "$base..HEAD") && [ "$n" = 0 ] || continue
+    git -C "$m" worktree remove "$w" || continue
+  fi
+  for br in "spot/$name" "spot/$name-head"; do
+    if git -C "$m" rev-parse -q --verify "refs/heads/$br" >/dev/null; then git -C "$m" branch -q -D "$br" || continue 2; fi
+  done
+  rm -f "$state" "$spotdir/$name.exit"
+  log "removed empty session $repo/$name"
+done
+# Only spot run's own slots, and only while no run holds the slot's lock.
+find /data/work -mindepth 2 -maxdepth 2 -type d -regextype posix-extended -regex '.*/run-[0-9a-f]{8}(-[2-8])?' -mtime +14 -print0 2>/dev/null |
+while IFS= read -r -d '' w; do
+  repo=$(basename "$(dirname "$w")"); key=${w##*/run-}; key=${key%%-*}
+  flock -n "$w.lock" git -C "/data/git/$repo.git" worktree remove --force "$w" || continue
+  rm -f "$w.lock"
+  ls -d "/data/work/$repo/run-$key" "/data/work/$repo/run-$key"-? >/dev/null 2>&1 ||
+    git -C "/data/git/$repo.git" update-ref -d "refs/spot/run/$key" 2>/dev/null
+  log "removed unused $w"
+done
+for m in /data/git/*.git; do [ -d "$m" ] && git -C "$m" worktree prune; done
+EOF
+chmod 755 /usr/local/bin/spot-gc
+
+# Keep caches bounded: Go and golangci-lint only drop entries unused for ~5 days.
+# spot-prune [idle]: bounds what /data keeps. Hourly and before every idle
+# power-off it removes empty sessions (spot-gc), Go build and lint cache
+# entries and Docker images unused for 3 days; the module and npm caches
+# stay warm. Above 80% use it empties the build caches and all unused
+# Docker data.
+cat > /usr/local/bin/spot-prune <<'EOF'
+#!/bin/bash
+sudo -u spot -H /usr/local/bin/spot-gc
+find /data/cache/go-build /data/cache/golangci-lint -type f -atime +3 -delete 2>/dev/null
+docker image prune -af --filter until=72h >/dev/null 2>&1
+docker builder prune -af --filter until=72h >/dev/null 2>&1
+use=$(df --output=pcent /data 2>/dev/null | tail -1 | tr -dc 0-9)
+[[ "$use" =~ ^[0-9]+$ ]] && [ "$use" -ge 80 ] || exit 0
+# Never under a running build: it would lose cache entries it is writing.
+for f in /run/spot/jobs/*; do [ -e "$f" ] && kill -0 "${f##*/}" 2>/dev/null && exit 0; done
+echo "$(date -Is) /data at ${use}%, emptying build caches" >> /data/spot-idle.log
+rm -rf /data/cache/go-build/* /data/cache/golangci-lint/*
+docker system prune -af >/dev/null 2>&1
+EOF
+chmod 755 /usr/local/bin/spot-prune
+cat > /etc/systemd/system/spot-prune.service <<'EOF'
+[Unit]
+Description=spot cache prune and session gc
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/spot-prune
+EOF
+cat > /etc/systemd/system/spot-prune.timer <<'EOF'
+[Unit]
+Description=spot cache prune and session gc
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=1h
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+# Idle time starts now, not before the first-boot install.
+date +%s > /run/spot/last-active
+systemctl enable --now spot-idle.timer spot-prune.timer
+systemctl stop spot-boot-deadline.timer 2>/dev/null || true
+touch /run/spot/ready
+echo "spot ready $(date -Is)"

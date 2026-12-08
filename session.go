@@ -1,0 +1,541 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"google.golang.org/api/compute/v1"
+	"google.golang.org/api/googleapi"
+)
+
+// session is stored on the VM next to its worktree, so any Mac terminal
+// can reattach and resume it.
+type session struct {
+	Harness string   `json:"harness"`
+	ID      string   `json:"id,omitzero"`
+	Base    string   `json:"base"`
+	Args    []string `json:"args,omitzero"`
+}
+
+var harnesses = []string{"claude", "codex", "agy"}
+
+var (
+	unsafeName = regexp.MustCompile(`[^A-Za-z0-9_-]`)
+	validName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+	validUUID  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	validSHA   = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+)
+
+// checkName accepts one path component. run- is reserved for the worktrees
+// of spot run, which spot-gc removes after 14 days.
+func checkName(name string) error {
+	if !validName.MatchString(name) || strings.HasPrefix(name, "run-") {
+		return fmt.Errorf("invalid session name %q: use letters, digits, - and _ (not starting with run-)", name)
+	}
+	return nil
+}
+
+// tmuxTarget addresses exactly this session; tmux otherwise matches prefixes.
+func (r repo) tmuxTarget(name string) string { return shellQuote("=" + r.tmuxName(name)) }
+
+func (r repo) tmuxName(name string) string { return unsafeName.ReplaceAllString(r.name+"-"+name, "_") }
+
+func (r repo) statePath(name string) string {
+	return "/data/work/" + r.name + "/.spot/" + name + ".json"
+}
+
+// command is the shell command starting the harness. A resumed session
+// continues its conversation: Claude by the ID spot chose at launch,
+// Codex and agy by the most recent conversation in the worktree.
+func (s session) command(resume bool) string {
+	if !resume {
+		args := s.Args
+		if s.Harness == "claude" {
+			args = append([]string{"--session-id", s.ID}, args...)
+		}
+		return shellJoin(append([]string{s.Harness}, args...))
+	}
+	switch s.Harness {
+	case "claude":
+		// --resume fails when the first session never got a message. Only
+		// that failure starts a new conversation: a signal (VM shutdown)
+		// must keep its status so no exit marker is written.
+		args := ""
+		if len(s.Args) > 0 {
+			args = " " + shellJoin(s.Args)
+		}
+		return fmt.Sprintf("claude --resume %[1]s%[2]s; rc=$?; if [ $rc -gt 0 ] && [ $rc -lt 128 ]; then claude --session-id %[1]s%[2]s; rc=$?; fi; (exit $rc)", s.ID, args)
+	case "codex":
+		return "codex resume --last"
+	default:
+		return "agy --continue"
+	}
+}
+
+func newUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+func (a *App) readSession(r repo, name string) (*session, error) {
+	out, err := a.remote("cat " + shellQuote(r.statePath(name)) + " 2>/dev/null || true")
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(out) == "" {
+		return nil, nil
+	}
+	var s session
+	if err := json.Unmarshal([]byte(out), &s); err != nil {
+		return nil, err
+	}
+	// The state file is on the VM; its fields end up in shell commands.
+	if !slices.Contains(harnesses, s.Harness) || !validSHA.MatchString(s.Base) || (s.ID != "" && !validUUID.MatchString(s.ID)) {
+		return nil, fmt.Errorf("session %s has invalid state", name)
+	}
+	return &s, nil
+}
+
+// startSession creates a worktree on the VM from the local HEAD and runs
+// the harness in it, or reattaches when the session already exists.
+func (a *App) startSession(ctx context.Context, harness, name string, args []string) error {
+	r, err := currentRepo()
+	if err != nil {
+		return err
+	}
+	if name == "" {
+		name = time.Now().Format("0102-150405")
+	}
+	if err := a.ensureUp(ctx); err != nil {
+		return err
+	}
+	if s, err := a.readSession(r, name); err != nil {
+		return err
+	} else if s != nil {
+		a.say("reusing session %s", name)
+		return a.attachLoop(ctx, r, name)
+	}
+	if err := a.ensureMirror(r); err != nil {
+		return err
+	}
+	base, err := gitOut(r.root, "rev-parse", "HEAD")
+	if err != nil {
+		return err
+	}
+	branch := "spot/" + name
+	if err := a.gitToVM(r.root, "push", "-q", "--no-verify", a.mirrorURL(r), "HEAD:refs/heads/"+branch); err != nil {
+		return fmt.Errorf("push HEAD to the VM: %w", err)
+	}
+	s := session{Harness: harness, Base: base, Args: args}
+	if harness == "claude" {
+		s.ID = newUUID()
+	}
+	state, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	w := r.work(name)
+	script := fmt.Sprintf(`set -e
+mkdir -p %[1]s
+git -C %[2]s worktree add -q %[3]s %[4]s
+printf '%%s' %[5]s > %[6]s`,
+		shellQuote("/data/work/"+r.name+"/.spot"), shellQuote(r.mirror()), shellQuote(w), shellQuote(branch),
+		shellQuote(string(state)), shellQuote(r.statePath(name)))
+	if _, err := a.remote(script); err != nil {
+		return fmt.Errorf("create worktree on the VM: %w", err)
+	}
+	if _, err := a.copyIncludes(r, "tar -x -C "+shellQuote(w)); err != nil {
+		return err
+	}
+	if err := a.launch(r, name, s, false); err != nil {
+		return err
+	}
+	a.say("session %s: %s in %s on branch %s", name, harness, w, branch)
+	return a.attachLoop(ctx, r, name)
+}
+
+func (r repo) exitPath(name string) string {
+	return "/data/work/" + r.name + "/.spot/" + name + ".exit"
+}
+
+// launch starts the harness in tmux. The exit marker is written only when
+// the harness quits by itself: a signal (VM shutdown, preemption) leaves
+// none, so the session is resumed instead of finished.
+func (a *App) launch(r repo, name string, s session, resume bool) error {
+	exit := shellQuote(r.exitPath(name))
+	inner := s.command(resume) + "; rc=$?; [ $rc -lt 128 ] && echo $rc > " + exit
+	_, err := a.remote(fmt.Sprintf("rm -f %s; touch %s; tmux new-session -d -s %s -c %s %s",
+		exit, shellQuote(r.statePath(name)), shellQuote(r.tmuxName(name)), shellQuote(r.work(name)),
+		shellQuote("bash -lc "+shellQuote(inner))))
+	return err
+}
+
+// attachLoop attaches the terminal to the session and keeps it attached:
+// a dropped connection (network loss, laptop sleep) reconnects by itself,
+// and a preempted VM is restarted and the conversation resumed. Only a VM
+// the idle watchdog stopped waits for Enter, so an open terminal does not
+// undo the idle stop. Detaching (Ctrl-b d) leaves the session running;
+// when the harness exits, the session is finished.
+func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
+	tmux := r.tmuxTarget(name)
+	reconnecting, failures := false, 0
+	attachedAt := time.Now()
+	for {
+		s, err := a.prepareAttach(ctx, r, name)
+		if err != nil {
+			failures++
+			if !reconnecting || ctx.Err() != nil || failures > 30 {
+				return err
+			}
+			// The VM may be shutting down: wait again, and start it only when
+			// that wait finds it preempted or the user asks.
+			a.say("reconnect failed (%v)", err)
+			if err := sleepCtx(ctx, 5*time.Second); err != nil {
+				return err
+			}
+			if a.allowStart, err = a.waitForReconnect(ctx, attachedAt, name); err != nil {
+				return err
+			}
+			continue
+		}
+		if s == nil {
+			return nil // finished
+		}
+		reconnecting, a.allowStart = false, true
+		attachedAt = time.Now()
+		fwd, err := a.startForwarding()
+		lost := err != nil
+		if err != nil {
+			failures++
+			if failures > 30 {
+				return err
+			}
+			a.say("%v", err)
+			if err := sleepCtx(ctx, 5*time.Second); err != nil {
+				return err
+			}
+		} else {
+			failures = 0
+			attach := a.ssh([]string{"-t", "-o", "ControlPath=" + fwd.ctl}, "tmux attach -t "+tmux)
+			attach.Stdin, attach.Stdout, attach.Stderr = os.Stdin, os.Stdout, os.Stderr
+			fwdCtx, stopForwarding := context.WithCancel(ctx)
+			go a.autoForward(fwdCtx, fwd.ctl, tmux)
+			// A closed terminal or SIGTERM cancels ctx; end the attach so the
+			// cleanup below still runs.
+			if err = attach.Start(); err == nil {
+				stopKill := context.AfterFunc(ctx, func() { _ = attach.Process.Kill() })
+				err = attach.Wait()
+				stopKill()
+			}
+			stopForwarding()
+			if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 255 {
+				lost = true
+			}
+			fwd.stop()
+		}
+		if !lost {
+			// Revoke the agent's access to this Mac at once; the VM side of
+			// the closed connection can linger until sshd's keepalive drops it.
+			_ = a.ssh(nil, fwd.cleanup()).Run()
+			switch a.sessionState(r, name) {
+			case "running":
+				if err != nil && ctx.Err() == nil {
+					return fmt.Errorf("attach: %w", err)
+				}
+				a.say("detached; the session keeps running. Reattach with: spot attach %s", name)
+				return nil
+			case "exited":
+				return a.finish(r, name, *s)
+			case "removed":
+				a.say("session %s was removed", name)
+				return nil
+			case "ended":
+				a.say("%s ended without an exit status; spot attach %s starts it again", s.Harness, name)
+				return nil
+			}
+		}
+		if a.allowStart, err = a.waitForReconnect(ctx, attachedAt, name); err != nil {
+			return err
+		}
+		reconnecting = true
+	}
+}
+
+// prepareAttach wakes the VM and makes sure the harness runs, resuming its
+// conversation when needed. It returns nil when the session had already
+// exited and is now finished.
+func (a *App) prepareAttach(ctx context.Context, r repo, name string) (*session, error) {
+	if err := a.ensureUp(ctx); err != nil {
+		return nil, err
+	}
+	s, err := a.readSession(r, name)
+	if err != nil {
+		return nil, err
+	}
+	if s == nil {
+		return nil, fmt.Errorf("no session %s for %s", name, r.name)
+	}
+	switch a.sessionState(r, name) {
+	case "exited":
+		return nil, a.finish(r, name, *s)
+	case "gone":
+		a.say("resuming %s", name)
+		if err := a.launch(r, name, *s, true); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+// sessionState is running (harness in tmux), exited (harness quit by
+// itself), gone (killed with the VM, resumable) or "" when unreachable.
+func (a *App) sessionState(r repo, name string) string {
+	out, err := a.remote(fmt.Sprintf("if tmux has-session -t %s 2>/dev/null; then echo running; elif [ -e %s ]; then echo exited; elif [ ! -e %s ]; then echo removed; elif [ -e /run/spot/ready ]; then echo ended; else echo gone; fi",
+		r.tmuxTarget(name), shellQuote(r.exitPath(name)), shellQuote(r.statePath(name))))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
+// waitForReconnect returns once the session can be reattached: right away
+// when the VM still runs (the connection dropped), after the network is
+// back, or when the VM was preempted. A VM stopped by the idle watchdog
+// waits for Enter. startOK tells whether the caller may start the VM.
+func (a *App) waitForReconnect(ctx context.Context, since time.Time, name string) (startOK bool, err error) {
+	a.say("connection to %s lost; reconnecting (Ctrl-C to quit)", name)
+	for ctx.Err() == nil {
+		inst, err := a.instance(ctx)
+		switch {
+		case isAuthError(err):
+			return false, err
+		case err != nil:
+			// Offline or asleep: keep trying.
+		case inst == nil:
+			return false, fmt.Errorf("the VM was deleted")
+		case inst.Status == "RUNNING":
+			return false, nil
+		case inst.Status == "TERMINATED" || inst.Status == "STOPPED":
+			if a.preemptedSince(ctx, inst, since) {
+				a.say("the VM was preempted; starting it again and resuming %s", name)
+				return true, nil
+			}
+			a.say("the VM stopped after being idle. Press Enter to wake it and resume %s, Ctrl-C to quit.", name)
+			return true, waitEnter(ctx)
+		}
+		if err := sleepCtx(ctx, 5*time.Second); err != nil {
+			return false, err
+		}
+	}
+	return false, ctx.Err()
+}
+
+// waitEnter waits for a line on stdin or for ctx to end.
+func waitEnter(ctx context.Context) error {
+	line := make(chan error, 1)
+	go func() {
+		_, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		line <- err
+	}()
+	select {
+	case err := <-line:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(d):
+		return nil
+	}
+}
+
+// preemptedSince reports whether GCP preempted the VM after the given time.
+func (a *App) preemptedSince(ctx context.Context, inst *compute.Instance, since time.Time) bool {
+	ops, err := a.gce.ZoneOperations.List(a.cfg.Project, a.cfg.Zone).Context(ctx).
+		Filter(fmt.Sprintf(`operationType = "compute.instances.preempted" AND targetId = %d`, inst.Id)).Do()
+	if err != nil {
+		return false
+	}
+	for _, op := range ops.Items {
+		if t, err := time.Parse(time.RFC3339, op.InsertTime); err == nil && t.After(since) {
+			return true
+		}
+	}
+	return false
+}
+
+// finish fetches the session's commits into local branches and removes the
+// worktree when nothing is left uncommitted, like agyw. The agent may have
+// committed on a detached HEAD or another branch: spot/<name> moves to the
+// worktree's HEAD when that only adds commits; when the two diverged, HEAD
+// is kept as spot/<name>-head, so neither tip loses its ref.
+func (a *App) finish(r repo, name string, s session) error {
+	branch, head := "spot/"+name, "spot/"+name+"-head"
+	out, err := a.remote(fmt.Sprintf(`set -e
+w=%[1]s; m=%[2]s; b=refs/heads/%[3]s; x=refs/heads/%[4]s
+st=$(git -C "$w" status --porcelain --untracked-files=all)
+h=$(git -C "$w" rev-parse HEAD)
+t=$(git -C "$m" rev-parse -q --verify "$b" || true)
+diverged=0
+if [ -z "$t" ] || git -C "$m" merge-base --is-ancestor "$t" "$h"; then git -C "$m" update-ref "$b" "$h"
+elif ! git -C "$m" merge-base --is-ancestor "$h" "$t"; then git -C "$m" update-ref "$x" "$h"; diverged=1; fi
+refs="$b"; [ "$diverged" = 1 ] && refs="$b $x"
+ahead=$(git -C "$m" rev-list --count $refs ^%[5]s)
+rc=$(cat %[6]s 2>/dev/null || echo 0)
+echo "$(printf '%%s' "$st" | grep -c . || true) $ahead $rc $diverged"`,
+		shellQuote(r.work(name)), shellQuote(r.mirror()), branch, head, s.Base, shellQuote(r.exitPath(name))))
+	if err != nil {
+		return fmt.Errorf("worktree status: %w", err)
+	}
+	var dirty, ahead, rc, diverged int
+	if n, err := fmt.Sscan(out, &dirty, &ahead, &rc, &diverged); n != 4 {
+		return fmt.Errorf("unexpected worktree status %q: %v", out, err)
+	}
+	if rc != 0 {
+		a.say("%s exited with status %d", s.Harness, rc)
+	}
+	if ahead > 0 {
+		refs := []string{branch}
+		if diverged == 1 {
+			refs = append(refs, head)
+		}
+		for _, ref := range refs {
+			if err := a.fetchBranch(r, ref); err != nil {
+				return err
+			}
+		}
+		a.say("fetched %d commit(s) into local %s", ahead, strings.Join(refs, " and "))
+	}
+	if dirty > 0 {
+		// Without the exit marker the session is stopped, and spot attach
+		// resumes the harness instead of finishing it again.
+		if _, err := a.remote("rm -f " + shellQuote(r.exitPath(name))); err != nil {
+			return err
+		}
+		a.say("%d uncommitted change(s) kept on the VM in %s; spot attach %s resumes, spot rm %s discards", dirty, r.work(name), name, name)
+		return nil
+	}
+	// Clean and fetched: force also removes submodules and read-only build output.
+	return a.removeSession(r, name, true)
+}
+
+// fetchBranch fetches a VM branch into the local branch of the same name,
+// fast-forward only. A local branch that has moved on is left alone and
+// the commits land in a new branch instead.
+func (a *App) fetchBranch(r repo, ref string) error {
+	if a.gitToVM(r.root, "fetch", "-q", a.mirrorURL(r), ref+":"+ref) == nil {
+		return nil
+	}
+	alt := ref + "-" + time.Now().Format("0102-150405")
+	if err := a.gitToVM(r.root, "fetch", "-q", a.mirrorURL(r), ref+":"+alt); err != nil {
+		return fmt.Errorf("fetch %s: %w", ref, err)
+	}
+	a.say("local %s has diverged; fetched into %s", ref, alt)
+	return nil
+}
+
+// removeSession removes the session's worktree, state and branch on the VM.
+// Without force a worktree with changes is kept, and so is the state.
+func (a *App) removeSession(r repo, name string, force bool) error {
+	flag := ""
+	if force {
+		flag = "--force "
+	}
+	script := fmt.Sprintf(`set -e
+tmux kill-session -t %[1]s 2>/dev/null || true
+if [ -d %[3]s ]; then git -C %[2]s worktree remove %[6]s%[3]s; fi
+git -C %[2]s worktree prune
+for br in %[7]s %[8]s; do
+  if git -C %[2]s rev-parse -q --verify "refs/heads/$br" >/dev/null; then git -C %[2]s branch -q -D "$br"; fi
+done
+rm -f %[4]s %[5]s`,
+		r.tmuxTarget(name), shellQuote(r.mirror()), shellQuote(r.work(name)), shellQuote(r.statePath(name)), shellQuote(r.exitPath(name)), flag,
+		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"))
+	if _, err := a.remote(script); err != nil {
+		return fmt.Errorf("remove session %s: %w", name, err)
+	}
+	a.say("removed session %s", name)
+	return nil
+}
+
+type sessionInfo struct{ name, status, harness, lastUsed string }
+
+// sessions lists the repository's sessions on the VM: running (harness in
+// tmux), stopped (resumable) or exited (harness quit, result not fetched).
+func (a *App) sessions(r repo) ([]sessionInfo, error) {
+	out, err := a.remote(fmt.Sprintf(`cd %s 2>/dev/null || exit 0
+for f in $(ls -t *.json 2>/dev/null); do n=${f%%.json}
+  t=$(printf %%s %s-"$n" | tr -c 'A-Za-z0-9_-' _)
+  if tmux has-session -t "=$t" 2>/dev/null; then st=running; elif [ -e "$n.exit" ]; then st=exited; else st=stopped; fi
+  echo "$n $st $(jq -r .harness "$f") $(date -u -r "$f" +%%Y-%%m-%%dT%%H:%%MZ)"
+done`, shellQuote("/data/work/"+r.name+"/.spot"), shellQuote(r.name)))
+	var list []sessionInfo
+	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
+		if f := strings.Fields(line); len(f) == 4 {
+			list = append(list, sessionInfo{f[0], f[1], f[2], f[3]})
+		}
+	}
+	return list, err
+}
+
+func (a *App) listSessions(r repo) error {
+	list, err := a.sessions(r)
+	for _, s := range list {
+		fmt.Printf("%-24s %-8s %-7s last used %s\n", s.name, s.status, s.harness, s.lastUsed)
+	}
+	if len(list) == 0 && err == nil {
+		fmt.Println("no sessions")
+	}
+	return err
+}
+
+// pickSession returns the only session, or lists them when there are several.
+func (a *App) pickSession(r repo) (string, error) {
+	list, err := a.sessions(r)
+	if err != nil {
+		return "", err
+	}
+	switch len(list) {
+	case 0:
+		return "", fmt.Errorf("no sessions for %s", r.name)
+	case 1:
+		return list[0].name, checkName(list[0].name)
+	}
+	_ = a.listSessions(r)
+	return "", errors.New("several sessions; name one: spot attach <name>")
+}
+
+func (a *App) login(harness string) error {
+	cmd := map[string]string{"claude": "claude", "codex": "codex login --device-auth", "agy": "agy"}[harness]
+	if cmd == "" {
+		return errors.New("usage: spot login claude|codex|agy")
+	}
+	ssh := a.ssh([]string{"-t"}, "bash -lc "+shellQuote(cmd))
+	ssh.Stdin, ssh.Stdout, ssh.Stderr = os.Stdin, os.Stdout, os.Stderr
+	return ssh.Run()
+}
+
+// isAuthError tells a lost permission or sign-in, which waiting does not
+// fix, from being offline.
+func isAuthError(err error) bool {
+	gerr, ok := errors.AsType[*googleapi.Error](err)
+	return ok && (gerr.Code == 401 || gerr.Code == 403)
+}

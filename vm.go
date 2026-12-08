@@ -1,0 +1,377 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+	"google.golang.org/api/compute/v1"
+)
+
+const sshHost = "spot-vm"
+
+// errVMStopped is returned by ensureUp when the VM is stopped and starting
+// it was not allowed (a reconnect must not undo an idle stop).
+var errVMStopped = errors.New("the VM is stopped")
+
+// sshKey returns the public half of spot's own key, creating it on first use.
+func (a *App) sshKey() (string, error) {
+	priv := filepath.Join(a.dir, "id_ed25519")
+	if pub, err := os.ReadFile(priv + ".pub"); err == nil {
+		return string(pub), nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return "", err
+	}
+	block, err := ssh.MarshalPrivateKey(privKey, "spot")
+	if err != nil {
+		return "", err
+	}
+	sshPub, err := ssh.NewPublicKey(pubKey)
+	if err != nil {
+		return "", err
+	}
+	pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))) + " spot\n"
+	if err := os.WriteFile(priv, pem.EncodeToMemory(block), 0o600); err != nil {
+		return "", err
+	}
+	return pub, os.WriteFile(priv+".pub", []byte(pub), 0o644)
+}
+
+// writeSSHConfig points the spot-vm host at the instance through an IAP
+// tunnel. The host key alias carries the instance ID, so a recreated VM
+// does not trip host key checking.
+func (a *App) writeSSHConfig(inst *compute.Instance) error {
+	conf := fmt.Sprintf(`Host %[1]s
+  HostName %[2]s
+  User spot
+  IdentityFile %[3]s/id_ed25519
+  IdentitiesOnly yes
+  UserKnownHostsFile %[3]s/known_hosts-%[4]d
+  GlobalKnownHostsFile none
+  HostKeyAlias spot-%[4]d
+  StrictHostKeyChecking yes
+  ProxyCommand gcloud --configuration=%[5]s compute start-iap-tunnel %[2]s %%p --listen-on-stdin --project=%[6]s --zone=%[7]s --verbosity=error
+  ControlMaster auto
+  ControlPath %[3]s/cm-%[4]d
+  ControlPersist 10m
+  ServerAliveInterval 15
+  ServerAliveCountMax 4
+  SetEnv TERM=xterm-256color
+`, sshHost, inst.Name, a.dir, inst.Id, a.cfg.GcloudConfig, a.cfg.Project, a.cfg.Zone)
+	return os.WriteFile(a.sshConfig, []byte(conf), 0o600)
+}
+
+// ssh returns a command running args (already shell-quoted) on the VM.
+func (a *App) ssh(flags []string, remote string) *exec.Cmd {
+	args := append([]string{"-F", a.sshConfig}, flags...)
+	args = append(args, sshHost)
+	if remote != "" {
+		args = append(args, remote)
+	}
+	return exec.Command("ssh", args...)
+}
+
+// remote runs a shell snippet on the VM and returns its stdout.
+func (a *App) remote(script string) (string, error) {
+	cmd := a.ssh(nil, script)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	return string(out), err
+}
+
+// ensureUp creates or starts the VM and waits until it accepts commands.
+func (a *App) ensureUp(ctx context.Context) error {
+	if flag, err := a.budgetExceeded(ctx); err != nil {
+		return err
+	} else if flag != "" {
+		return fmt.Errorf("monthly budget spent (period starting %s); the budget guard stopped the VM", flag)
+	}
+	inst, err := a.instance(ctx)
+	if err != nil {
+		return err
+	}
+	if inst == nil {
+		if !a.allowStart {
+			return errors.New("the VM was deleted")
+		}
+		a.say("creating %s (%s, spot) in %s; first boot installs toolchains, about 5 minutes", a.cfg.Name, a.cfg.Machine, a.cfg.Zone)
+		if err := a.createInstance(ctx); err != nil {
+			return fmt.Errorf("create instance: %w", err)
+		}
+		if inst, err = a.instance(ctx); err != nil {
+			return err
+		}
+		if inst == nil {
+			return fmt.Errorf("the VM %s disappeared after creation", a.cfg.Name)
+		}
+	}
+	if err := a.syncMetadata(ctx, inst); err != nil {
+		return fmt.Errorf("update metadata: %w", err)
+	}
+	if err := a.dropPublicIP(ctx, inst); err != nil {
+		return fmt.Errorf("remove public IP: %w", err)
+	}
+	for inst.Status != "RUNNING" {
+		switch inst.Status {
+		case "TERMINATED", "STOPPED", "SUSPENDED":
+			if !a.allowStart {
+				return errVMStopped
+			}
+			a.say("starting %s", a.cfg.Name)
+			if err := a.startInstance(ctx, inst.Status == "SUSPENDED"); err != nil {
+				return fmt.Errorf("start instance: %w", err)
+			}
+		default:
+			time.Sleep(3 * time.Second)
+		}
+		if inst, err = a.instance(ctx); err != nil {
+			return err
+		}
+		if inst == nil {
+			return fmt.Errorf("the VM %s disappeared", a.cfg.Name)
+		}
+	}
+	if err := a.writeSSHConfig(inst); err != nil {
+		return err
+	}
+	return a.waitReady(ctx, inst)
+}
+
+// syncMetadata brings the VM's spot-managed metadata (startup script,
+// hardening flags) to what this binary carries. The startup script runs on
+// the next boot.
+func (a *App) syncMetadata(ctx context.Context, inst *compute.Instance) error {
+	want, err := a.managedMetadata()
+	if err != nil {
+		return err
+	}
+	md := inst.Metadata
+	if md == nil {
+		md = &compute.Metadata{}
+		inst.Metadata = md
+	}
+	changed := false
+	// The legacy key would authorize keys besides spot's.
+	if i := slices.IndexFunc(md.Items, func(it *compute.MetadataItems) bool { return it.Key == "sshKeys" }); i >= 0 {
+		md.Items = slices.Delete(md.Items, i, i+1)
+		changed = true
+	}
+	for k, v := range want {
+		i := slices.IndexFunc(md.Items, func(it *compute.MetadataItems) bool { return it.Key == k })
+		switch {
+		case i < 0:
+			md.Items = append(md.Items, &compute.MetadataItems{Key: k, Value: new(v)})
+		case md.Items[i].Value == nil || *md.Items[i].Value != v:
+			md.Items[i].Value = new(v)
+		default:
+			continue
+		}
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	op, err := a.gce.Instances.SetMetadata(a.cfg.Project, a.cfg.Zone, inst.Name, md).Context(ctx).Do()
+	if err != nil {
+		return err
+	}
+	if err := a.waitZoneOp(ctx, op); err != nil {
+		return err
+	}
+	if inst.Status == "RUNNING" {
+		a.say("updated the VM's metadata; a new startup script applies on the next boot")
+	}
+	return nil
+}
+
+// managedMetadata is the instance metadata spot owns. It is reconciled on
+// every connect, so config changes reach the VM and no other SSH key stays.
+func (a *App) managedMetadata() (map[string]string, error) {
+	pub, err := a.sshKey()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{
+		"startup-script":    startupScript,
+		"ssh-keys":          "spot:" + strings.TrimSpace(pub),
+		"spot-idle-minutes": strconv.Itoa(a.cfg.IdleMinutes),
+		"spot-max-hours":    strconv.Itoa(a.cfg.MaxHours),
+		// The guest agent publishes the SSH host keys here, so spot can pin
+		// them instead of trusting the first connection.
+		"enable-guest-attributes": "TRUE",
+		// Only spot's own key, never project-wide keys.
+		"block-project-ssh-keys": "TRUE",
+		"enable-oslogin":         "FALSE",
+	}, nil
+}
+
+// pinHostKeys enrolls the VM's SSH host keys once per instance, read from
+// its guest attributes through the authenticated Compute API. Later changes
+// are not accepted: a changed key fails SSH's strict host key check.
+func (a *App) pinHostKeys(ctx context.Context, inst *compute.Instance) error {
+	path := filepath.Join(a.dir, fmt.Sprintf("known_hosts-%d", inst.Id))
+	alias := fmt.Sprintf("spot-%d ", inst.Id)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	attrs, err := a.gce.Instances.GetGuestAttributes(a.cfg.Project, a.cfg.Zone, inst.Name).QueryPath("hostkeys/").Context(ctx).Do()
+	if err != nil {
+		return err
+	}
+	var lines []string
+	if attrs.QueryValue != nil {
+		for _, e := range attrs.QueryValue.Items {
+			key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(e.Key + " " + strings.TrimSpace(e.Value)))
+			if err != nil || key.Type() != e.Key {
+				return fmt.Errorf("invalid host key %q from guest attributes", e.Key)
+			}
+			lines = append(lines, alias+strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))))
+		}
+	}
+	if len(lines) == 0 {
+		return errors.New("the VM has not published its host keys yet")
+	}
+	// Written whole or not at all: a partial file would pin a partial key set.
+	tmp, err := os.CreateTemp(a.dir, "known_hosts-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+func (a *App) waitReady(ctx context.Context, inst *compute.Instance) error {
+	deadline := time.Now().Add(20 * time.Minute)
+	said := false
+	for {
+		// The VM may go down while we wait (idle stop, preemption).
+		if cur, err := a.instance(ctx); err == nil && (cur == nil || cur.Status != "RUNNING") {
+			return errVMStopped
+		}
+		err := a.pinHostKeys(ctx, inst)
+		if err == nil {
+			err = a.ssh([]string{"-o", "ConnectTimeout=20"}, "test -f /run/spot/ready").Run()
+		}
+		if err == nil {
+			if err := a.forwardCredentials(); err != nil {
+				return err
+			}
+			if err := a.matchCuaDriver(); err != nil {
+				a.say("cua-driver on the VM: %v", err)
+			}
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("VM not ready after 20 minutes; see /var/log/spot-startup.log via `spot ssh`: %w", err)
+		}
+		if !said {
+			a.say("waiting for the VM to finish booting")
+			said = true
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+// forwardCredentials copies the GitHub token into RAM on the VM (cleared on
+// every stop) and sets the git identity, so agents can fetch, commit and push.
+// A failed lookup keeps what the VM already has.
+func (a *App) forwardCredentials() error {
+	token, err := exec.Command("gh", "auth", "token").Output()
+	if err != nil || len(strings.TrimSpace(string(token))) == 0 {
+		a.say("gh auth token failed; the VM keeps its GitHub token, if any")
+	}
+	// Without --global, so an identity set only in this repository counts.
+	name, _ := exec.Command("git", "config", "user.name").Output()
+	email, _ := exec.Command("git", "config", "user.email").Output()
+	// Any spot command from the Mac counts as someone being there for the
+	// idle watchdog's max_hours cap.
+	script := "umask 077"
+	if a.allowStart {
+		script += "; date +%s > /run/spot/presence"
+	}
+	if len(strings.TrimSpace(string(token))) > 0 {
+		script += "; cat > /run/spot/gh-token.tmp && mv /run/spot/gh-token.tmp /run/spot/gh-token"
+	}
+	for k, v := range map[string][]byte{"user.name": name, "user.email": email} {
+		if s := strings.TrimSpace(string(v)); s != "" {
+			script += fmt.Sprintf("; git config --global %s %s", k, shellQuote(s))
+		}
+	}
+	cmd := a.ssh(nil, script)
+	cmd.Stdin = strings.NewReader(strings.TrimSpace(string(token)))
+	cmd.Stderr = os.Stderr
+	return cmd.Run()
+}
+
+func (a *App) down(ctx context.Context) error {
+	inst, err := a.instance(ctx)
+	if err != nil || inst == nil {
+		return err
+	}
+	if inst.Status == "TERMINATED" {
+		a.say("%s is already stopped", a.cfg.Name)
+		return nil
+	}
+	op, err := a.gce.Instances.Stop(a.cfg.Project, a.cfg.Zone, a.cfg.Name).Context(ctx).Do()
+	if err != nil {
+		return err
+	}
+	return a.waitZoneOp(ctx, op)
+}
+
+func (a *App) status(ctx context.Context) error {
+	inst, err := a.instance(ctx)
+	if err != nil {
+		return err
+	}
+	if inst == nil {
+		fmt.Printf("%s: not created (spot up creates it)\n", a.cfg.Name)
+		return nil
+	}
+	fmt.Printf("%s: %s, %s spot in %s, idle stop after %dm\n", inst.Name, inst.Status,
+		filepath.Base(inst.MachineType), a.cfg.Zone, a.cfg.IdleMinutes)
+	if flag, err := a.budgetExceeded(ctx); err == nil && flag != "" {
+		fmt.Printf("budget: spent for the period starting %s; spot up refuses to start\n", flag)
+	}
+	if inst.Status != "RUNNING" {
+		return nil
+	}
+	if err := a.writeSSHConfig(inst); err != nil {
+		return err
+	}
+	if err := a.pinHostKeys(ctx, inst); err != nil {
+		return err
+	}
+	out, err := a.remote(`uptime; df -h --output=size,used,avail,pcent /data | tail -1 | sed 's/^/data: /'; ` +
+		`du -sh /data/cache/go-build 2>/dev/null | sed 's/^/go build cache: /'; ` +
+		`ls /run/spot/jobs | wc -l | sed 's/^/running jobs: /'; tmux ls 2>/dev/null || echo 'no sessions'`)
+	fmt.Print(out)
+	return err
+}
