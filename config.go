@@ -13,28 +13,26 @@ import (
 // Config is read from ~/.config/spot/config.json, which is written with
 // these defaults on first use.
 type Config struct {
-	GcloudConfig string `json:"gcloud_config"`
-	Project      string `json:"project"`
-	Zone         string `json:"zone"`
-	Name         string `json:"name"`
-	Machine      string `json:"machine"`
-	DiskType     string `json:"disk_type"`
-	BootGB       int64  `json:"boot_gb"`
-	DataGB       int64  `json:"data_gb"`
-	IdleMinutes  int    `json:"idle_minutes"`
-	MaxHours     int    `json:"max_hours"`
+	Project     string `json:"project"`
+	Zone        string `json:"zone"`
+	Name        string `json:"name"`
+	Machine     string `json:"machine"`
+	DiskType    string `json:"disk_type"`
+	BootGB      int64  `json:"boot_gb"`
+	DataGB      int64  `json:"data_gb"`
+	IdleMinutes int    `json:"idle_minutes"`
+	MaxHours    int    `json:"max_hours"`
 }
 
 var defaultConfig = Config{
-	GcloudConfig: "spot",
-	Zone:         "europe-west4-a",
-	Name:         "spot",
-	Machine:      "n4-standard-16",
-	DiskType:     "hyperdisk-balanced",
-	BootGB:       50,
-	DataGB:       200,
-	IdleMinutes:  20,
-	MaxHours:     24,
+	Zone:        "europe-west4-a",
+	Name:        "spot",
+	Machine:     "n4-standard-16",
+	DiskType:    "hyperdisk-balanced",
+	BootGB:      50,
+	DataGB:      200,
+	IdleMinutes: 20,
+	MaxHours:    24,
 }
 
 func configDir() (string, error) {

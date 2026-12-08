@@ -43,14 +43,14 @@ date +%s > /run/spot/last-active
 # failed install must not leave the VM running and billing.
 systemd-run --unit=spot-boot-deadline --on-active=45min /bin/systemctl poweroff
 
-version=4
+version=5
 set -o pipefail
 if [[ $(cat /var/lib/spot/installed 2>/dev/null) != "$version" ]]; then
   # needrestart would restart journald and the guest agent in the middle of this script.
   export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
   apt-get update -q
   apt-get install -y -q git tmux build-essential python3 python3-venv jq unzip zstd ripgrep \
-    docker.io docker-compose-v2 docker-buildx protobuf-compiler gh
+    docker.io docker-compose-v2 docker-buildx protobuf-compiler gh libxi6
   mkdir -p /etc/docker
   echo '{"data-root":"/data/docker","log-opts":{"max-size":"20m","max-file":"2"}}' > /etc/docker/daemon.json
   systemctl restart docker

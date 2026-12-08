@@ -26,6 +26,7 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
   spot up | down | status                 start, stop or inspect the VM
   spot ssh [cmd]                          shell on the VM
   spot login claude|codex|agy             sign a harness in on the VM (once)
+  spot auth < key.json                    store the service account key in the login Keychain
 
 While attached, ports listening on the VM (1024-10000) are forwarded to the
 same localhost port on the Mac, and the Mac's cua-driver is available to the
@@ -39,6 +40,7 @@ type App struct {
 	dir       string
 	sshConfig string
 	gce       *compute.Service
+	exe       string // this binary, for the SSH ProxyCommand
 	// allowStart lets ensureUp start a stopped VM; a reconnect clears it
 	// until it knows the VM was preempted or the user asked.
 	allowStart bool
@@ -89,11 +91,23 @@ func run(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 1, fmt.Errorf("config: %w", err)
 	}
+	switch {
+	case args[0] == "auth" && len(args) == 1:
+		return 0, storeKey(ctx, cfg, dir, os.Stdin)
+	case args[0] == "tunnel" && len(args) == 5:
+		// The SSH ProxyCommand; not for people. It names the VM itself, so a
+		// config edit cannot redirect a running attach to another VM.
+		return 1, tunnel(ctx, dir, args[1], args[2], args[3], args[4])
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return 1, err
+	}
 	gce, err := newCompute(ctx, cfg, dir)
 	if err != nil {
 		return 1, err
 	}
-	a := &App{cfg: cfg, dir: dir, sshConfig: filepath.Join(dir, "ssh_config"), gce: gce, allowStart: true}
+	a := &App{cfg: cfg, dir: dir, sshConfig: filepath.Join(dir, "ssh_config"), gce: gce, exe: exe, allowStart: true}
 	cmd, rest := args[0], args[1:]
 
 	switch {

@@ -62,7 +62,7 @@ Each entry scores likelihood and impact from 1 to 10.
 ## VM and project
 
 ### spot trusts an existing VM, disk, router and firewall rule by name
-- Where: `vm.go` (`ensureUp`), `gcp.go` (`createInstance`, `ensureNAT`, `ensureFirewall`)
+- Where: `vm.go` (`ensureUp`), `gcp.go` (`createInstance`, `checkNAT`, `checkFirewall`)
 - Scores: likelihood 2, impact 7
 - spot expects a project of its own; in a shared project a same-named resource would be adopted and reconfigured.
 
@@ -77,7 +77,7 @@ Each entry scores likelihood and impact from 1 to 10.
 - spot removes IPv4 access configs only; the default network is IPv4-only, so this matters only for a custom dual-stack network.
 
 ### A NAT that does not cover the VM's subnet
-- Where: `gcp.go` (`ensureNAT`, `dropPublicIP`)
+- Where: `gcp.go` (`checkNAT`, `dropPublicIP`)
 - Scores: likelihood 1, impact 7
 - spot checks that its router has a NAT, not which subnets it covers; a hand-edited NAT can leave the VM without internet access.
 
@@ -108,3 +108,24 @@ Each entry scores likelihood and impact from 1 to 10.
 - Scores: likelihood 2, impact 5
 - Once the flag is cleared, a delayed over-budget notification from the previous month sets it again and stops the VM;
   the next notification of the current month clears it.
+
+## Credentials
+
+### A tunnel cannot reconnect with an expired token
+- Where: `auth.go` (`tunnel`)
+- Scores: likelihood 3, impact 5
+- gcloud reads the token file once and never refreshes it, and IAP checks the token again when the tunnel reconnects after a network drop.
+  A tunnel gets a token with at least 50 minutes left; a drop after that ends the connection.
+  An attach reconnects on its own with a new token; `spot open` and a long `spot ssh` or `spot run` must be started again.
+
+### The key is not pinned to the login keychain
+- Where: `keychain_darwin.go` (`loadKey`, `saveKey`)
+- Scores: likelihood 2, impact 6
+- spot uses the default keychain and the search list; with another default keychain the key is stored there,
+  and an item of the same service and project in another unlocked keychain would be read or updated instead.
+
+### A token minted during a key rotation can be cached after it
+- Where: `auth.go` (`storeKey`, `keyTokenSource`)
+- Scores: likelihood 1, impact 4
+- A spot command that minted a token from the old key while `spot auth` ran can write it to the cache after `spot auth` removed it.
+  The token stays valid until it expires (at most an hour), as Google keeps tokens of deleted keys valid until then.

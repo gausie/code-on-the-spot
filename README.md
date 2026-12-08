@@ -50,6 +50,7 @@ spot open <vm-port> [local-port]        forward a VM port to the Mac and open it
 spot up | down | status                 start, stop or inspect the VM
 spot ssh [cmd]                          shell on the VM
 spot login claude|codex|agy             sign a harness in on the VM (once)
+spot auth < key.json                    store the service account key in the login Keychain
 ```
 
 ### Sessions
@@ -114,7 +115,8 @@ Anything running as the agent's user on the VM can then act as you in that brows
 
 ## Install
 
-Requirements on the Mac: Go, the [gcloud CLI](https://cloud.google.com/sdk/docs/install), `gh` signed in to GitHub, and git.
+Requirements on the Mac: Go, the Xcode command line tools (spot reads the Keychain through cgo),
+the [gcloud CLI](https://cloud.google.com/sdk/docs/install), `gh` signed in to GitHub, and git.
 
 ```
 git clone https://github.com/jensneuse/code-on-the-spot && cd code-on-the-spot
@@ -123,23 +125,60 @@ go build -o ~/.local/bin/spot .
 
 ## GCP setup
 
-spot expects a GCP project of its own: it deletes the default network's permissive firewall rules.
+spot works as a service account of its own, `spot-cli`, whose custom role holds only the permissions spot uses.
+Its key lives in your login Keychain, so spot never needs a gcloud login of yours.
+You set the project up once with your own (administrator) gcloud login; spot itself cannot change IAM, the network or the firewall.
+Use a project of its own: the setup deletes the default network's permissive firewall rules.
+In an organization, the policy `iam.disableServiceAccountKeyCreation` (on by default in organizations created since May 2024)
+must allow keys for this project.
 
-1. Create a gcloud configuration and a project, and link a billing account:
+1. Create the project, link a billing account and enable the APIs:
 
    ```
-   gcloud config configurations create spot
+   P=<project-id>; REGION=europe-west4
    gcloud auth login
-   gcloud projects create <project-id>
-   gcloud billing projects link <project-id> --billing-account=<billing-account-id>
-   gcloud --configuration=spot services enable compute.googleapis.com iap.googleapis.com --project=<project-id>
+   gcloud projects create $P
+   gcloud billing projects link $P --billing-account=<billing-account-id>
+   gcloud services enable compute.googleapis.com iap.googleapis.com iam.googleapis.com --project=$P
    ```
 
-2. Write `~/.config/spot/config.json` (the first `spot` command writes it with defaults and asks for `project`; edit `gcloud_config`, `project` and `zone`):
+2. Network: outbound access through Cloud NAT, inbound SSH only from Google's IAP range, and none of the default open rules.
+
+   ```
+   gcloud compute routers create spot-nat --network=default --region=$REGION --project=$P
+   gcloud compute routers nats create spot-nat --router=spot-nat --region=$REGION --project=$P \
+     --auto-allocate-nat-external-ips --nat-all-subnet-ip-ranges
+   gcloud compute firewall-rules create spot-allow-iap-ssh --network=default --direction=INGRESS \
+     --source-ranges=35.235.240.0/20 --target-tags=spot-ssh --allow=tcp:22 --project=$P
+   gcloud compute firewall-rules delete default-allow-ssh default-allow-rdp default-allow-icmp default-allow-internal \
+     --project=$P --quiet
+   ```
+
+3. The service account and its role.
+   Each permission maps to a call spot makes: reading, creating, starting, resuming and stopping the VM,
+   its metadata (SSH key, startup script), tags and labels, its guest attributes (host keys), removing a public IP,
+   the data disk, the default subnet, zone operations (waiting, finding a preemption),
+   the project's metadata (the budget flag), checking the NAT router and the firewall rule, and the IAP tunnel.
+   It cannot delete anything, change IAM or the network, or act as another service account
+   (the VM runs without one).
+
+   ```
+   gcloud iam roles create spotCli --project=$P --title="spot CLI" --stage=GA --permissions=\
+   compute.instances.get,compute.instances.create,compute.instances.start,compute.instances.resume,\
+   compute.instances.stop,compute.instances.setMetadata,compute.instances.setTags,compute.instances.setLabels,\
+   compute.instances.getGuestAttributes,compute.instances.deleteAccessConfig,compute.disks.get,compute.disks.create,\
+   compute.disks.use,compute.subnetworks.use,compute.zoneOperations.get,\
+   compute.zoneOperations.list,compute.projects.get,compute.routers.get,compute.firewalls.get,\
+   iap.tunnelInstances.accessViaIAP
+   gcloud iam service-accounts create spot-cli --display-name="spot CLI" --project=$P
+   gcloud projects add-iam-policy-binding $P --role=projects/$P/roles/spotCli \
+     --member=serviceAccount:spot-cli@$P.iam.gserviceaccount.com --condition=None
+   ```
+
+4. Write `~/.config/spot/config.json` (the first `spot` command writes it with defaults and asks for `project`):
 
    ```json
    {
-     "gcloud_config": "spot",
      "project": "<project-id>",
      "zone": "europe-west4-a",
      "name": "spot",
@@ -152,12 +191,28 @@ spot expects a GCP project of its own: it deletes the default network's permissi
    }
    ```
 
-3. `spot up` creates the firewall rule, Cloud NAT, the data disk and the VM.
+   The zone must be in the NAT's region.
+
+5. Create a key and hand it straight to spot, which stores it in your login Keychain; the key never touches the disk
+   (`CLOUDSDK_CORE_LOG_HTTP=false` keeps it out of gcloud's logs even if you turned HTTP logging on):
+
+   ```
+   CLOUDSDK_CORE_LOG_HTTP=false gcloud iam service-accounts keys create /dev/stdout \
+     --iam-account=spot-cli@$P.iam.gserviceaccount.com | spot auth
+   ```
+
+   `spot auth` accepts only a key of `spot-cli` in the configured project.
+
+   From here on spot needs no gcloud login; you can `gcloud auth revoke` your own account if you like.
+   To rotate the key, run the same command again, then delete the old key
+   (`gcloud iam service-accounts keys list` / `keys delete` with `--iam-account=spot-cli@$P.iam.gserviceaccount.com`).
+
+6. `spot up` creates the data disk and the VM.
    The first boot installs Go, Node, Docker and the three harnesses (about 5 minutes).
-4. `spot login claude`, `spot login codex` and `spot login agy` sign the harnesses in on the VM (once; the logins live on the boot disk).
+7. `spot login claude`, `spot login codex` and `spot login agy` sign the harnesses in on the VM (once; the logins live on the boot disk).
 
 Changing the machine type of an existing VM: `spot down`, then
-`gcloud --configuration=spot compute instances set-machine-type spot --machine-type=<type> --zone=<zone>`,
+`gcloud compute instances set-machine-type spot --machine-type=<type> --zone=<zone> --project=$P` with your own login,
 and update `machine` in the config.
 
 ### Budget guard (optional)
@@ -168,43 +223,56 @@ and sets the project metadata key `spot-budget-exceeded`.
 While that key is set, `spot up` refuses to start the VM and the idle watchdog powers it off.
 It stops the VMs first and then sets the key, so a failure to set the key never leaves the VM running.
 The function clears the key with the first notification of the next period and ignores late notifications from older periods.
+Set it up with your own gcloud login, like the project.
 
 ```
 P=<project-id>; SA=spot-budget-guard@$P.iam.gserviceaccount.com
-gcloud --configuration=spot services enable billingbudgets.googleapis.com pubsub.googleapis.com \
+gcloud services enable billingbudgets.googleapis.com pubsub.googleapis.com \
   cloudfunctions.googleapis.com run.googleapis.com cloudbuild.googleapis.com --project=$P
-gcloud --configuration=spot pubsub topics create spot-budget --project=$P
-gcloud --configuration=spot iam service-accounts create spot-budget-guard --project=$P
-gcloud --configuration=spot projects add-iam-policy-binding $P --member=serviceAccount:$SA --role=roles/compute.instanceAdmin.v1
+gcloud pubsub topics create spot-budget --project=$P
+gcloud iam service-accounts create spot-budget-guard --project=$P
+gcloud projects add-iam-policy-binding $P --member=serviceAccount:$SA --role=roles/compute.instanceAdmin.v1
 # Setting project metadata (the flag) requires acting as the project's service accounts.
-gcloud --configuration=spot projects add-iam-policy-binding $P --member=serviceAccount:$SA --role=roles/iam.serviceAccountUser
-cd budgetguard && gcloud --configuration=spot functions deploy spot-budget-guard --gen2 \
+gcloud projects add-iam-policy-binding $P --member=serviceAccount:$SA --role=roles/iam.serviceAccountUser
+cd budgetguard && gcloud functions deploy spot-budget-guard --gen2 \
   --project=$P --region=europe-west4 --runtime=go127 --source=. --entry-point=Guard \
   --trigger-http --no-allow-unauthenticated --service-account=$SA \
   --set-env-vars=PROJECT=$P --memory=256Mi --max-instances=1
-gcloud --configuration=spot run services add-iam-policy-binding spot-budget-guard --region=europe-west4 --project=$P \
+gcloud run services add-iam-policy-binding spot-budget-guard --region=europe-west4 --project=$P \
   --member=serviceAccount:$SA --role=roles/run.invoker
-gcloud --configuration=spot pubsub subscriptions create spot-budget-guard --project=$P --topic=spot-budget \
+gcloud pubsub subscriptions create spot-budget-guard --project=$P --topic=spot-budget \
   --push-endpoint=<function URL> --push-auth-service-account=$SA
-gcloud --configuration=spot billing budgets create --billing-account=<billing-account-id> --display-name=spot \
+gcloud billing budgets create --billing-account=<billing-account-id> --display-name=spot \
   --budget-amount=100USD --calendar-period=month --credit-types-treatment=exclude-all-credits \
   --threshold-rule=percent=0.5 --threshold-rule=percent=0.9 --threshold-rule=percent=1.0 \
   --notifications-rule-pubsub-topic=projects/$P/topics/spot-budget
 ```
 
 The budget's currency must match the billing account's.
-Test it with `gcloud pubsub topics publish spot-budget --message='{"budgetAmount":100,"costAmount":1,"costIntervalStart":"2026-01-01T00:00:00Z"}'`
+Test it with `gcloud pubsub topics publish spot-budget --project=$P --message='{"budgetAmount":100,"costAmount":1,"costIntervalStart":"2026-01-01T00:00:00Z"}'`
 and read the function's log.
 
 ## Security
 
 Every connection between the Mac and the VM is SSH inside Google's IAP TCP tunnel (TLS), authenticated twice:
-IAP checks your Google identity, SSH checks spot's key and the VM's pinned host key.
+IAP checks the `spot-cli` service account, SSH checks spot's key and the VM's pinned host key.
 Nothing on the VM is reachable from the internet.
 
+- Google Cloud: spot acts only as `spot-cli`, whose custom role allows the calls listed in the setup and nothing else:
+  no deleting, no IAM, no network or firewall changes, no acting as a service account.
+  Its key is a generic password (service `code-on-the-spot`, account the project id) in the login Keychain.
+  spot stores it, so macOS lets only that `spot` binary read it without asking; reading it directly from any other program,
+  `security` included, brings up a Keychain prompt. This does not protect against other code running as you that controls
+  the `spot` process (it is not built with the hardened runtime).
+  A rebuilt `spot` is a different binary to macOS: allow it once with "Always Allow".
+- spot mints one-hour access tokens from the key and caches the current one in `~/.config/spot/token-<project>.json`.
+  The SSH ProxyCommand (`spot tunnel`) runs gcloud's IAP tunnel with an empty gcloud configuration of its own
+  (`~/.config/spot/gcloud`), so no login or impersonation setting of yours applies, and hands it a token with at least
+  50 minutes left in a file of its own under `~/.config/spot/tunnel-tokens/`, removed after 70 minutes. All are mode 600.
 - The VM has no public IP; Cloud NAT (`spot-nat`) gives it outbound access and allows no inbound connections.
 - Firewall: the only ingress rule allows TCP 22 from Google's IAP range `35.235.240.0/20` to VMs tagged `spot-ssh`.
-  spot deletes the default network's rules that open SSH, RDP and ICMP and every port inside the network.
+  The setup deletes the default network's rules that open SSH, RDP and ICMP and every port inside the network,
+  and spot refuses to create a VM while one of them exists.
 - SSH: spot's own ed25519 key is the only key the VM accepts (instance `ssh-keys` reconciled on every connect, `block-project-ssh-keys`, OS Login off).
   Host keys are pinned once per instance: spot reads them from the VM's guest attributes through the authenticated Compute API
   on first contact and connects with `StrictHostKeyChecking yes` and no global known hosts.
@@ -227,10 +295,12 @@ Nothing on the VM is reachable from the internet.
 - The budget guard accepts only authenticated pushes from its own service account.
   It acts on any well-formed message on its topic, so anyone who may publish there (project owners and editors,
   and the billing service) can stop the VM or clear the flag; keep the project to yourself.
-- On the Mac, `~/.config/spot` is mode 700; the private key, cached access token and config are mode 600.
+- On the Mac, `~/.config/spot` is mode 700; the SSH key, the access token files and the config are mode 600.
 
 Accepted trade-offs:
 
+- The service account key does not expire. Anyone who can run programs as you can run `spot` and so use it
+  within the role; it cannot leave the Keychain without a prompt. Rotate it as described in the setup.
 - The `spot` user has passwordless sudo and Docker access; the VM is a single-user machine and all sessions share one trust domain.
 - The GitHub token is exported as `GH_TOKEN` on the VM so agents can push and open pull requests;
   any code an agent runs there can read it. Use a fine-grained token if that is too broad.

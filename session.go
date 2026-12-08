@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/oauth2"
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
 )
@@ -536,6 +537,13 @@ func (a *App) login(harness string) error {
 // isAuthError tells a lost permission or sign-in, which waiting does not
 // fix, from being offline.
 func isAuthError(err error) bool {
+	if errors.Is(err, errNoKey) {
+		return true
+	}
+	// Google refused the service account key (deleted or disabled).
+	if _, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
+		return true
+	}
 	gerr, ok := errors.AsType[*googleapi.Error](err)
 	return ok && (gerr.Code == 401 || gerr.Code == 403)
 }

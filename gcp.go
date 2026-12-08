@@ -3,19 +3,14 @@ package main
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
-	"golang.org/x/oauth2"
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
@@ -35,41 +30,8 @@ const (
 	budgetFlag = "spot-budget-exceeded"
 )
 
-// gcloudToken borrows gcloud's credentials for the configured account, so
-// spot needs no separate application-default login. The token and its real
-// expiry are cached, because gcloud takes about a second per call.
-type gcloudToken struct{ config, cache string }
-
-type cachedToken struct {
-	AccessToken string    `json:"access_token"`
-	Expiry      time.Time `json:"token_expiry"`
-}
-
-func (g gcloudToken) Token() (*oauth2.Token, error) {
-	var tok cachedToken
-	if data, err := os.ReadFile(g.cache); err == nil && json.Unmarshal(data, &tok) == nil && time.Until(tok.Expiry) > 2*time.Minute {
-		return &oauth2.Token{AccessToken: tok.AccessToken, Expiry: tok.Expiry}, nil
-	}
-	out, err := exec.Command("gcloud", "--configuration="+g.config, "config", "config-helper", "--format=json", "--force-auth-refresh").Output()
-	if err != nil {
-		return nil, fmt.Errorf("gcloud config config-helper: %w", err)
-	}
-	var helper struct {
-		Credential cachedToken `json:"credential"`
-	}
-	if err := json.Unmarshal(out, &helper); err != nil {
-		return nil, fmt.Errorf("gcloud config config-helper: %w", err)
-	}
-	tok = helper.Credential
-	if data, err := json.Marshal(tok); err == nil {
-		_ = os.WriteFile(g.cache, data, 0o600)
-	}
-	return &oauth2.Token{AccessToken: tok.AccessToken, Expiry: tok.Expiry}, nil
-}
-
 func newCompute(ctx context.Context, cfg Config, dir string) (*compute.Service, error) {
-	ts := oauth2.ReuseTokenSource(nil, gcloudToken{config: cfg.GcloudConfig, cache: filepath.Join(dir, "token-"+cfg.GcloudConfig)})
-	return compute.NewService(ctx, option.WithTokenSource(ts))
+	return compute.NewService(ctx, option.WithTokenSource(newTokenSource(ctx, cfg.Project, dir)))
 }
 
 func isNotFound(err error) bool {
@@ -96,63 +58,29 @@ func (a *App) waitZoneOp(ctx context.Context, op *compute.Operation) error {
 	return opError(op)
 }
 
-func (a *App) waitGlobalOp(ctx context.Context, op *compute.Operation) error {
-	for op.Status != "DONE" {
-		var err error
-		op, err = a.gce.GlobalOperations.Wait(a.cfg.Project, op.Name).Context(ctx).Do()
-		if err != nil {
-			return err
-		}
-	}
-	return opError(op)
-}
-
-func (a *App) waitRegionOp(ctx context.Context, region string, op *compute.Operation) error {
-	for op.Status != "DONE" {
-		var err error
-		op, err = a.gce.RegionOperations.Wait(a.cfg.Project, region, op.Name).Context(ctx).Do()
-		if err != nil {
-			return err
-		}
-	}
-	return opError(op)
-}
-
-// ensureNAT gives the VM outbound internet access through Cloud NAT, so it
-// needs no public IP and nothing can reach it from the internet, whatever
-// the firewall says.
-func (a *App) ensureNAT(ctx context.Context) error {
+// checkNAT checks the Cloud NAT that gives the VM outbound internet access,
+// so it needs no public IP and nothing can reach it from the internet. The
+// NAT is set up once by an administrator (README, Google Cloud setup).
+func (a *App) checkNAT(ctx context.Context) error {
 	region := a.cfg.Zone[:strings.LastIndex(a.cfg.Zone, "-")]
 	router, err := a.gce.Routers.Get(a.cfg.Project, region, natRouter).Context(ctx).Do()
-	if err == nil {
-		if len(router.Nats) == 0 {
-			return fmt.Errorf("router %s exists without a NAT; the VM would lose internet access", natRouter)
-		}
-		return nil
+	if isNotFound(err) {
+		return fmt.Errorf("cloud NAT router %s is missing in %s; create it as described in the README", natRouter, region)
 	}
-	if !isNotFound(err) {
-		return err
-	}
-	op, err := a.gce.Routers.Insert(a.cfg.Project, region, &compute.Router{
-		Name:    natRouter,
-		Network: "global/networks/default",
-		Nats: []*compute.RouterNat{{
-			Name:                          natRouter,
-			NatIpAllocateOption:           "AUTO_ONLY",
-			SourceSubnetworkIpRangesToNat: "ALL_SUBNETWORKS_ALL_IP_RANGES",
-		}},
-	}).Context(ctx).Do()
 	if err != nil {
 		return err
 	}
-	return a.waitRegionOp(ctx, region, op)
+	if len(router.Nats) == 0 {
+		return fmt.Errorf("router %s has no NAT; the VM would have no internet access", natRouter)
+	}
+	return nil
 }
 
 // dropPublicIP removes the public IP of a VM created with one.
 // It also checks the NAT on every connect: without it a private VM has no
 // internet access.
 func (a *App) dropPublicIP(ctx context.Context, inst *compute.Instance) error {
-	if err := a.ensureNAT(ctx); err != nil {
+	if err := a.checkNAT(ctx); err != nil {
 		return err
 	}
 	for _, nic := range inst.NetworkInterfaces {
@@ -199,46 +127,33 @@ func (a *App) budgetExceeded(ctx context.Context) (string, error) {
 	return "", nil
 }
 
-// ensureFirewall allows SSH only through IAP and nothing else: the default
-// network's rules that open SSH, RDP and ICMP to the internet and every
-// port inside the network are removed.
-func (a *App) ensureFirewall(ctx context.Context) error {
+// checkFirewall checks that SSH is allowed only through IAP: spot's rule
+// exists and the default network's open rules are gone. An administrator
+// sets this up once (README, Google Cloud setup).
+func (a *App) checkFirewall(ctx context.Context) error {
+	if _, err := a.gce.Firewalls.Get(a.cfg.Project, firewallName).Context(ctx).Do(); isNotFound(err) {
+		return fmt.Errorf("firewall rule %s is missing; create it as described in the README", firewallName)
+	} else if err != nil {
+		return err
+	}
 	for _, name := range []string{"default-allow-ssh", "default-allow-rdp", "default-allow-icmp", "default-allow-internal"} {
-		op, err := a.gce.Firewalls.Delete(a.cfg.Project, name).Context(ctx).Do()
-		if isNotFound(err) {
-			continue
+		_, err := a.gce.Firewalls.Get(a.cfg.Project, name).Context(ctx).Do()
+		if err == nil {
+			return fmt.Errorf("firewall rule %s is still there; delete it as described in the README", name)
 		}
-		if err != nil {
-			return err
-		}
-		if err := a.waitGlobalOp(ctx, op); err != nil {
+		if !isNotFound(err) {
 			return err
 		}
 	}
-	_, err := a.gce.Firewalls.Get(a.cfg.Project, firewallName).Context(ctx).Do()
-	if !isNotFound(err) {
-		return err
-	}
-	op, err := a.gce.Firewalls.Insert(a.cfg.Project, &compute.Firewall{
-		Name:         firewallName,
-		Network:      "global/networks/default",
-		Direction:    "INGRESS",
-		SourceRanges: []string{iapRange},
-		TargetTags:   []string{networkTag},
-		Allowed:      []*compute.FirewallAllowed{{IPProtocol: "tcp", Ports: []string{"22"}}},
-	}).Context(ctx).Do()
-	if err != nil {
-		return err
-	}
-	return a.waitGlobalOp(ctx, op)
+	return nil
 }
 
 func (a *App) createInstance(ctx context.Context) error {
-	if err := a.ensureNAT(ctx); err != nil {
-		return fmt.Errorf("cloud NAT: %w", err)
+	if err := a.checkNAT(ctx); err != nil {
+		return err
 	}
-	if err := a.ensureFirewall(ctx); err != nil {
-		return fmt.Errorf("firewall: %w", err)
+	if err := a.checkFirewall(ctx); err != nil {
+		return err
 	}
 	zone := "zones/" + a.cfg.Zone
 	diskType := zone + "/diskTypes/" + a.cfg.DiskType

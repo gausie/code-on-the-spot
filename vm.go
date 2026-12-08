@@ -66,14 +66,14 @@ func (a *App) writeSSHConfig(inst *compute.Instance) error {
   GlobalKnownHostsFile none
   HostKeyAlias spot-%[4]d
   StrictHostKeyChecking yes
-  ProxyCommand gcloud --configuration=%[5]s compute start-iap-tunnel %[2]s %%p --listen-on-stdin --project=%[6]s --zone=%[7]s --verbosity=error
+  ProxyCommand %[5]s tunnel %[6]s %[7]s %[2]s %%p
   ControlMaster auto
-  ControlPath %[3]s/cm-%[4]d
+  ControlPath %[3]s/cm-sa-%[4]d
   ControlPersist 10m
   ServerAliveInterval 15
   ServerAliveCountMax 4
   SetEnv TERM=xterm-256color
-`, sshHost, inst.Name, a.dir, inst.Id, a.cfg.GcloudConfig, a.cfg.Project, a.cfg.Zone)
+`, sshHost, inst.Name, a.dir, inst.Id, shellQuote(a.exe), a.cfg.Project, a.cfg.Zone)
 	return os.WriteFile(a.sshConfig, []byte(conf), 0o600)
 }
 
@@ -97,6 +97,10 @@ func (a *App) remote(script string) (string, error) {
 
 // ensureUp creates or starts the VM and waits until it accepts commands.
 func (a *App) ensureUp(ctx context.Context) error {
+	// Every SSH connection goes through gcloud's IAP tunnel.
+	if _, err := exec.LookPath("gcloud"); err != nil {
+		return fmt.Errorf("gcloud is not installed: %w", err)
+	}
 	if flag, err := a.budgetExceeded(ctx); err != nil {
 		return err
 	} else if flag != "" {
@@ -271,9 +275,12 @@ func (a *App) waitReady(ctx context.Context, inst *compute.Instance) error {
 		if cur, err := a.instance(ctx); err == nil && (cur == nil || cur.Status != "RUNNING") {
 			return errVMStopped
 		}
+		var stderr strings.Builder
 		err := a.pinHostKeys(ctx, inst)
 		if err == nil {
-			err = a.ssh([]string{"-o", "ConnectTimeout=20"}, "test -f /run/spot/ready").Run()
+			probe := a.ssh([]string{"-o", "ConnectTimeout=20"}, "test -f /run/spot/ready")
+			probe.Stderr = &stderr
+			err = probe.Run()
 		}
 		if err == nil {
 			if err := a.forwardCredentials(); err != nil {
@@ -285,7 +292,7 @@ func (a *App) waitReady(ctx context.Context, inst *compute.Instance) error {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("VM not ready after 20 minutes; see /var/log/spot-startup.log via `spot ssh`: %w", err)
+			return fmt.Errorf("VM not ready after 20 minutes (%s); see /var/log/spot-startup.log via `spot ssh`: %w", strings.TrimSpace(stderr.String()), err)
 		}
 		if !said {
 			a.say("waiting for the VM to finish booting")
