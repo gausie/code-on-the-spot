@@ -315,7 +315,7 @@ func (a *App) waitReady(ctx context.Context, inst *compute.Instance) error {
 		// a VM that booted with an older spot's script never does.
 		if errors.Is(err, errNoHostKeys) && cur != nil {
 			if started, perr := time.Parse(time.RFC3339, cur.LastStartTimestamp); perr == nil && time.Since(started) > 5*time.Minute {
-				return errors.New("the VM booted without publishing its host keys (an older spot's startup script); restart it: spot down && spot up")
+				return errors.New("the VM booted without publishing its host keys (an older spot's startup script); restart it: spot restart")
 			}
 		}
 		if err == nil {
@@ -378,7 +378,9 @@ func (a *App) forwardCredentials() error {
 	return cmd.Run()
 }
 
-func (a *App) down(ctx context.Context) error {
+// down stops the VM. Without force it refuses while a terminal is attached
+// to a session: stopping would cut that agent off mid-work.
+func (a *App) down(ctx context.Context, force bool) error {
 	inst, err := a.instance(ctx)
 	if err != nil || inst == nil {
 		return err
@@ -389,6 +391,15 @@ func (a *App) down(ctx context.Context) error {
 	if inst.Status == "TERMINATED" {
 		a.say("%s is already stopped", a.cfg.Name)
 		return nil
+	}
+	if !force && inst.Status == "RUNNING" {
+		out, err := a.remote("tmux list-clients -F '#{session_name}' 2>/dev/null | sort -u")
+		if err != nil {
+			return fmt.Errorf("check for attached terminals (--force skips it): %w", err)
+		}
+		if attached := strings.Fields(out); len(attached) > 0 {
+			return fmt.Errorf("terminals are attached to %s; detach them or pass --force", strings.Join(attached, ", "))
+		}
 	}
 	op, err := a.gce.Instances.Stop(a.cfg.Project, a.cfg.Zone, a.cfg.Name).Context(ctx).Do()
 	if err != nil {

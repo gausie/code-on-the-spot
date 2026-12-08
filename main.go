@@ -23,7 +23,8 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
   spot rm <name>                          discard a session's worktree and branch on the VM
   spot run [--] <cmd...>                  run a command on the VM against the current working tree
   spot open <vm-port> [local-port]        forward a VM port to the Mac and open it in the browser
-  spot up | down | status                 start, stop or inspect the VM
+  spot up | status                        start or inspect the VM
+  spot down | restart [--force]           stop, or stop and start, the VM; refuses while a terminal is attached
   spot ssh [cmd]                          shell on the VM
   spot login claude|codex|agy             sign a harness in on the VM (once)
   spot auth < key.json                    store the service account key in the login Keychain
@@ -185,8 +186,18 @@ func run(ctx context.Context, args []string) (int, error) {
 		return 0, a.open(ctx, remotePort, localPort)
 	case cmd == "up":
 		return 0, a.ensureUp(ctx)
-	case cmd == "down":
-		return 0, a.down(ctx)
+	case (cmd == "down" || cmd == "restart") && len(rest) <= 1:
+		force := len(rest) == 1
+		if force && rest[0] != "--force" {
+			break
+		}
+		if err := a.down(ctx, force); err != nil {
+			return 1, err
+		}
+		if cmd == "down" {
+			return 0, nil
+		}
+		return 0, a.ensureUp(ctx)
 	case cmd == "status":
 		return 0, a.status(ctx)
 	case cmd == "ssh":

@@ -47,7 +47,8 @@ spot ls                                 sessions of the current repository: runn
 spot rm <name>                          discard a session's worktree and branch on the VM
 spot run [--] <cmd...>                  run a command on the VM against the current working tree
 spot open <vm-port> [local-port]        forward a VM port to the Mac and open it in the browser
-spot up | down | status                 start, stop or inspect the VM
+spot up | status                        start or inspect the VM
+spot down | restart [--force]           stop, or stop and start, the VM; refuses while a terminal is attached
 spot ssh [cmd]                          shell on the VM
 spot login claude|codex|agy             sign a harness in on the VM (once)
 spot auth < key.json                    store the service account key in the login Keychain
