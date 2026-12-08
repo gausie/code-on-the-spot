@@ -43,7 +43,7 @@ date +%s > /run/spot/last-active
 # failed install must not leave the VM running and billing.
 systemd-run --unit=spot-boot-deadline --on-active=45min /bin/systemctl poweroff
 
-version=7
+version=8
 set -o pipefail
 if [[ $(cat /var/lib/spot/installed 2>/dev/null) != "$version" ]]; then
   # needrestart would restart journald and the guest agent in the middle of this script.
@@ -145,6 +145,163 @@ EOF
 # Git asks for GitHub credentials with the token the Mac forwards into /run (RAM).
 git config --system credential.https://github.com.helper \
   '!f() { test "$1" = get && echo username=x-access-token && echo "password=$(cat /run/spot/gh-token)"; }; f'
+
+# Harness notifications: see spot-term. tmux passes wrapped sequences only
+# with allow-passthrough.
+cat > /usr/local/bin/spot-term <<'EOF'
+#!/usr/bin/python3
+# spot-term CMD...: runs CMD in a pty of its own and carries its terminal
+# notifications through tmux to the terminal on the Mac. tmux drops OSC
+# sequences it does not know: the program status reports of OSC 7501 and the
+# notifications of OSC 9, 99 and 777 go out wrapped in tmux passthrough
+# (allow-passthrough on). tmux also answers terminal queries itself, so the
+# OSC 7501 support query is answered here, before tmux's device attributes.
+import errno, fcntl, os, pty, select, signal, struct, sys, termios, tty
+
+ESC = b"\x1b"
+WRAP = (b"7501;", b"9;", b"99;", b"777;")
+QUERY = b"7501;?"
+
+
+def wrap(seq):
+    return ESC + b"Ptmux;" + seq.replace(ESC, ESC + ESC) + ESC + b"\\"
+
+
+def osc_end(buf, i):
+    """End of the OSC starting at buf[i] (ESC ]), or -1 when incomplete."""
+    j = i + 2
+    while j < len(buf):
+        if buf[j] == 7:
+            return j + 1
+        if buf[j] == 0x1B:
+            if j + 1 == len(buf):
+                return -1
+            return j + 2 if buf[j + 1] == ord("\\") else j
+        j += 1
+    return -1
+
+
+def dcs_end(buf, i):
+    """End of the DCS starting at buf[i] (ESC P), or -1 when incomplete.
+    Inside tmux passthrough an ESC is doubled."""
+    j = i + 2
+    while j < len(buf):
+        if buf[j] == 0x1B:
+            if j + 1 == len(buf):
+                return -1
+            if buf[j + 1] == ord("\\"):
+                return j + 2
+            j += 2
+            continue
+        j += 1
+    return -1
+
+
+def filter_out(buf, answer):
+    """Returns what to write to tmux and what to keep for the next read."""
+    out, i = bytearray(), 0
+    while True:
+        k = buf.find(ESC, i)
+        if k < 0 or k + 1 >= len(buf):
+            if k < 0:
+                out += buf[i:]
+                return bytes(out), b""
+            out += buf[i:k]
+            return bytes(out), buf[k:]
+        out += buf[i:k]
+        kind = buf[k + 1]
+        if kind not in (ord("]"), ord("P")):
+            out += buf[k:k + 2]
+            i = k + 2
+            continue
+        end = osc_end(buf, k) if kind == ord("]") else dcs_end(buf, k)
+        if end < 0:
+            if len(buf) - k > 8192:  # not a sequence we can wait for
+                out += buf[k:]
+                return bytes(out), b""
+            return bytes(out), buf[k:]
+        seq = buf[k:end]
+        body = seq[2:]
+        if kind == ord("]") and body.startswith(QUERY):
+            answer()
+        elif kind == ord("]") and body.startswith(WRAP):
+            out += wrap(seq)
+        else:
+            out += seq
+        i = end
+
+
+def main():
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execvp(sys.argv[1], sys.argv[1:])
+
+    def resize(*_):
+        try:
+            ws = fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8)
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, ws)
+            os.kill(pid, signal.SIGWINCH)
+        except OSError:
+            pass
+
+    resize()
+    signal.signal(signal.SIGWINCH, resize)
+    for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, lambda n, _: os.kill(pid, n))
+    old = termios.tcgetattr(0) if os.isatty(0) else None
+    if old:
+        tty.setraw(0)
+    pending = b""
+
+    def answer():
+        os.write(fd, ESC + b"]" + QUERY + ESC + b"\\")
+
+    try:
+        fds = [0, fd]
+        while fd in fds:
+            try:
+                r, _, _ = select.select(fds, [], [])
+            except InterruptedError:
+                continue
+            if 0 in r:
+                data = os.read(0, 65536)
+                if data:
+                    os.write(fd, data)
+                else:
+                    fds.remove(0)
+            if fd in r:
+                try:
+                    data = os.read(fd, 65536)
+                except OSError as e:
+                    if e.errno != errno.EIO:
+                        raise
+                    data = b""
+                if not data:
+                    if pending:
+                        os.write(1, pending)
+                    break
+                out, pending = filter_out(pending + data, answer)
+                if out:
+                    os.write(1, out)
+    finally:
+        if old:
+            termios.tcsetattr(0, termios.TCSADRAIN, old)
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            break
+        except InterruptedError:
+            continue
+    if os.WIFSIGNALED(status):
+        sys.exit(128 + os.WTERMSIG(status))
+    sys.exit(os.WEXITSTATUS(status))
+
+
+if __name__ == "__main__":
+    main()
+EOF
+chmod 755 /usr/local/bin/spot-term
+printf 'set -g allow-passthrough on\n' > /etc/tmux.conf
 
 cat > /usr/local/bin/spot-exec <<'EOF'
 #!/bin/bash

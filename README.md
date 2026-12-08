@@ -60,8 +60,12 @@ adds a worktree in `/data/work/<repo>/<name>`, copies the git-ignored files list
 and attaches your terminal to the harness running in tmux.
 Session names are letters, digits, `-` and `_`; without one, spot uses the date and time.
 Detaching (`Ctrl-b d`) leaves the agent running.
-Harnesses start in auto mode: Claude with `--permission-mode auto`, Codex with `--approve-for-me`, agy with `--mode auto`.
-A mode flag of your own after `--` (for example `--permission-mode plan`, `-s read-only` or `--mode plan`) replaces it.
+Harnesses start in yolo mode, without permission prompts: the VM is their sandbox.
+That is Claude with `--dangerously-skip-permissions`, Codex with `--dangerously-bypass-approvals-and-sandbox`, agy with `--dangerously-skip-permissions`.
+They can still reach what spot forwards to the VM: your GitHub token and, while attached, cua-driver on your Mac.
+A mode flag of your own after `--` (for example `--permission-mode auto`, `--approve-for-me` or `--mode auto`) replaces it.
+Harness notifications reach your terminal as if the harness ran locally: `spot-term` on the VM passes their status reports
+(OSC 7501, which iTerm2 3.7 shows and notifies on) and OSC 9 notifications through tmux, which would otherwise drop them.
 
 When the harness exits, spot moves `spot/<name>` to the worktree's `HEAD`, fetches it into the local branch `spot/<name>`,
 and removes the worktree unless it holds uncommitted changes.

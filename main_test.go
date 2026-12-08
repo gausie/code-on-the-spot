@@ -19,20 +19,20 @@ func TestShellQuote(t *testing.T) {
 
 func TestSessionCommand(t *testing.T) {
 	claude := session{Harness: "claude", ID: "1234", Args: []string{"--model", "opus 5"}}
-	assert.Equal(t, `claude --session-id 1234 --permission-mode auto --model 'opus 5'`, claude.command(false))
+	assert.Equal(t, `claude --session-id 1234 --dangerously-skip-permissions --model 'opus 5'`, claude.command(false))
 	// Falls back to a new conversation only when --resume itself failed, not
 	// when a signal (VM shutdown) killed it; the exit status is kept.
-	assert.Equal(t, `claude --resume 1234 --permission-mode auto --model 'opus 5'; rc=$?; if [ $rc -gt 0 ] && [ $rc -lt 128 ]; then claude --session-id 1234 --permission-mode auto --model 'opus 5'; rc=$?; fi; (exit $rc)`, claude.command(true))
+	assert.Equal(t, `claude --resume 1234 --dangerously-skip-permissions --model 'opus 5'; rc=$?; if [ $rc -gt 0 ] && [ $rc -lt 128 ]; then claude --session-id 1234 --dangerously-skip-permissions --model 'opus 5'; rc=$?; fi; (exit $rc)`, claude.command(true))
 
 	codex := session{Harness: "codex", Args: []string{"-m", "o3"}}
-	assert.Equal(t, `codex --approve-for-me -m o3`, codex.command(false))
-	assert.Equal(t, `codex resume --last --approve-for-me -m o3`, codex.command(true))
+	assert.Equal(t, `codex --dangerously-bypass-approvals-and-sandbox -m o3`, codex.command(false))
+	assert.Equal(t, `codex resume --last --dangerously-bypass-approvals-and-sandbox -m o3`, codex.command(true))
 
 	agy := session{Harness: "agy", Args: []string{"--model", "carbon"}}
-	assert.Equal(t, `agy --mode auto --model carbon`, agy.command(false))
-	assert.Equal(t, `agy --continue --mode auto --model carbon`, agy.command(true))
+	assert.Equal(t, `agy --dangerously-skip-permissions --model carbon`, agy.command(false))
+	assert.Equal(t, `agy --continue --dangerously-skip-permissions --model carbon`, agy.command(true))
 
-	// A mode the user chose replaces auto mode.
+	// A mode the user chose replaces yolo mode.
 	assert.Equal(t, `claude --session-id 1 --permission-mode plan`, session{Harness: "claude", ID: "1", Args: []string{"--permission-mode", "plan"}}.command(false))
 	assert.Equal(t, `codex -s read-only`, session{Harness: "codex", Args: []string{"-s", "read-only"}}.command(false))
 	assert.Equal(t, `agy --mode=plan`, session{Harness: "agy", Args: []string{"--mode=plan"}}.command(false))

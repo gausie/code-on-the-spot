@@ -58,19 +58,20 @@ func (r repo) statePath(name string) string {
 // command is the shell command starting the harness. A resumed session
 // continues its conversation: Claude by the ID spot chose at launch,
 // Codex and agy by the most recent conversation in the worktree.
-// autoMode holds each harness's auto mode flags and the flags with which
-// a user picks another mode instead.
-var autoMode = map[string]struct{ flags, overrides []string }{
-	"claude": {[]string{"--permission-mode", "auto"}, []string{"--permission-mode", "--dangerously-skip-permissions"}},
-	"codex": {[]string{"--approve-for-me"}, []string{"--approve-for-me", "-a", "--ask-for-approval", "-s", "--sandbox",
+// yoloMode holds each harness's flags for running without permission
+// prompts (the VM is the sandbox) and the flags with which a user picks
+// another mode instead.
+var yoloMode = map[string]struct{ flags, overrides []string }{
+	"claude": {[]string{"--dangerously-skip-permissions"}, []string{"--permission-mode", "--dangerously-skip-permissions"}},
+	"codex": {[]string{"--dangerously-bypass-approvals-and-sandbox"}, []string{"--approve-for-me", "-a", "--ask-for-approval", "-s", "--sandbox",
 		"--full-auto", "--dangerously-bypass-approvals-and-sandbox"}},
-	"agy": {[]string{"--mode", "auto"}, []string{"--mode", "--dangerously-skip-permissions"}},
+	"agy": {[]string{"--dangerously-skip-permissions"}, []string{"--mode", "--dangerously-skip-permissions"}},
 }
 
-// args are the session's arguments, after the auto mode flags unless the
+// args are the session's arguments, after the yolo mode flags unless the
 // user chose a mode.
 func (s session) args() []string {
-	m := autoMode[s.Harness]
+	m := yoloMode[s.Harness]
 	for _, a := range s.Args {
 		name, _, _ := strings.Cut(a, "=")
 		if slices.Contains(m.overrides, name) {
@@ -235,7 +236,8 @@ func (r repo) stoppedPath(name string) string {
 // none, so the session is resumed instead of finished.
 func (a *App) launch(r repo, name string, s session, resume bool) error {
 	exit := shellQuote(r.exitPath(name))
-	inner := s.command(resume) + "; rc=$?; [ $rc -lt 128 ] && echo $rc > " + exit
+	// spot-term carries the harness's notifications through tmux to the Mac.
+	inner := "spot-term bash -c " + shellQuote(s.command(resume)) + "; rc=$?; [ $rc -lt 128 ] && echo $rc > " + exit
 	_, err := a.remote(fmt.Sprintf("rm -f %s; touch %s; tmux new-session -d -s %s -c %s %s",
 		exit, shellQuote(r.statePath(name)), shellQuote(r.tmuxName(name)), shellQuote(r.work(name)),
 		shellQuote("bash -lc "+shellQuote(inner))))
