@@ -28,7 +28,7 @@ type session struct {
 	Args    []string `json:"args,omitzero"`
 }
 
-var harnesses = []string{"claude", "codex", "agy"}
+var harnesses = []string{"claude", "codex", "agy", "shell"}
 
 var (
 	unsafeName = regexp.MustCompile(`[^A-Za-z0-9_-]`)
@@ -83,6 +83,11 @@ func (s session) args() []string {
 
 func (s session) command(resume bool) string {
 	args := s.args()
+	if s.Harness == "shell" {
+		// bash exits with the status of the last command, 130 after a
+		// Ctrl-C: that must not read as a signal, which keeps the session.
+		return shellJoin(append([]string{"bash", "-l"}, args...)) + "; rc=$?; [ $rc -lt 128 ] || rc=1; (exit $rc)"
+	}
 	if !resume {
 		if s.Harness == "claude" {
 			args = append([]string{"--session-id", s.ID}, args...)

@@ -42,6 +42,7 @@ and it runs only while you use it.
 
 ```
 spot claude|codex|agy [name] [-- args]  new session: worktree on the VM from HEAD, harness in tmux
+spot shell [name] [-- args]             new session like the above, with a bash shell instead of a harness
 spot attach [name]                      reattach from any terminal; wakes the VM and resumes the conversation
 spot ls                                 sessions of the current repository: running, stopped or exited
 spot rm <name>                          discard a session's worktree and branch on the VM
@@ -71,6 +72,8 @@ Harness notifications reach your terminal as if the harness ran locally: `spot-t
 When the harness exits, spot moves `spot/<name>` to the worktree's `HEAD`, fetches it into the local branch `spot/<name>`,
 and removes the worktree unless it holds uncommitted changes.
 Claude resumes by the session ID spot chose at launch, Codex and agy by the most recent conversation in the worktree.
+`spot shell` runs a login bash in the session instead of a harness.
+`exit` ends it like a harness exit, and a resumed session starts a new shell.
 
 | Situation | What happens |
 |---|---|

@@ -18,6 +18,7 @@ import (
 const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
 
   spot claude|codex|agy [name] [-- args]  new session: worktree on the VM from HEAD, harness in tmux
+  spot shell [name] [-- args]             new session like the above, with a bash shell instead of a harness
   spot attach [name]                      reattach from any terminal; wakes the VM and resumes the conversation
   spot ls                                 sessions of the current repository: running, stopped or exited
   spot rm <name>                          discard a session's worktree and branch on the VM
