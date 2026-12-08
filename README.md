@@ -60,6 +60,8 @@ adds a worktree in `/data/work/<repo>/<name>`, copies the git-ignored files list
 and attaches your terminal to the harness running in tmux.
 Session names are letters, digits, `-` and `_`; without one, spot uses the date and time.
 Detaching (`Ctrl-b d`) leaves the agent running.
+Harnesses start in auto mode: Claude with `--permission-mode auto`, Codex with `--approve-for-me`, agy with `--mode auto`.
+A mode flag of your own after `--` (for example `--permission-mode plan`, `-s read-only` or `--mode plan`) replaces it.
 
 When the harness exits, spot moves `spot/<name>` to the worktree's `HEAD`, fetches it into the local branch `spot/<name>`,
 and removes the worktree unless it holds uncommitted changes.
@@ -116,7 +118,8 @@ Anything running as the agent's user on the VM can then act as you in that brows
 ## Install
 
 Requirements on the Mac: Go, the Xcode command line tools (spot reads the Keychain through cgo),
-the [gcloud CLI](https://cloud.google.com/sdk/docs/install), `gh` signed in to GitHub, and git.
+`gh` signed in to GitHub, and git.
+The one-time project setup below also needs the [gcloud CLI](https://cloud.google.com/sdk/docs/install); spot itself does not.
 
 ```
 git clone https://github.com/jensneuse/code-on-the-spot && cd code-on-the-spot
@@ -157,7 +160,7 @@ must allow keys for this project.
 3. The service account and its role.
    Each permission maps to a call spot makes: reading, creating, starting, resuming and stopping the VM,
    its metadata (SSH key, startup script), tags and labels, its guest attributes (host keys), removing a public IP,
-   the data disk, the default subnet, zone operations (waiting, finding a preemption),
+   the data disk and its label, the default subnet, zone operations (waiting, finding a preemption),
    the project's metadata (the budget flag), checking the NAT router and the firewall rule, and the IAP tunnel.
    It cannot delete anything, change IAM or the network, or act as another service account
    (the VM runs without one).
@@ -167,7 +170,7 @@ must allow keys for this project.
    compute.instances.get,compute.instances.create,compute.instances.start,compute.instances.resume,\
    compute.instances.stop,compute.instances.setMetadata,compute.instances.setTags,compute.instances.setLabels,\
    compute.instances.getGuestAttributes,compute.instances.deleteAccessConfig,compute.disks.get,compute.disks.create,\
-   compute.disks.use,compute.subnetworks.use,compute.zoneOperations.get,\
+   compute.disks.use,compute.disks.setLabels,compute.subnetworks.use,compute.zoneOperations.get,\
    compute.zoneOperations.list,compute.projects.get,compute.routers.get,compute.firewalls.get,\
    iap.tunnelInstances.accessViaIAP
    gcloud iam service-accounts create spot-cli --display-name="spot CLI" --project=$P
@@ -265,10 +268,10 @@ Nothing on the VM is reachable from the internet.
   `security` included, brings up a Keychain prompt. This does not protect against other code running as you that controls
   the `spot` process (it is not built with the hardened runtime).
   A rebuilt `spot` is a different binary to macOS: allow it once with "Always Allow".
-- spot mints one-hour access tokens from the key and caches the current one in `~/.config/spot/token-<project>.json`.
-  The SSH ProxyCommand (`spot tunnel`) runs gcloud's IAP tunnel with an empty gcloud configuration of its own
-  (`~/.config/spot/gcloud`), so no login or impersonation setting of yours applies, and hands it a token with at least
-  50 minutes left in a file of its own under `~/.config/spot/tunnel-tokens/`, removed after 70 minutes. All are mode 600.
+- spot mints one-hour access tokens from the key and caches the current one in `~/.config/spot/token-<project>.json` (mode 600).
+  A cached token counts only if it came from the key `spot auth` stored last, so a rotation retires the old key's tokens.
+- The SSH ProxyCommand (`spot tunnel`) speaks IAP's TCP tunnel protocol itself, over TLS to `tunnel.cloudproxy.app`.
+  It takes a fresh token on every connect and reconnect, so a tunnel survives network drops however long it runs.
 - The VM has no public IP; Cloud NAT (`spot-nat`) gives it outbound access and allows no inbound connections.
 - Firewall: the only ingress rule allows TCP 22 from Google's IAP range `35.235.240.0/20` to VMs tagged `spot-ssh`.
   The setup deletes the default network's rules that open SSH, RDP and ICMP and every port inside the network,

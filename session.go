@@ -58,9 +58,31 @@ func (r repo) statePath(name string) string {
 // command is the shell command starting the harness. A resumed session
 // continues its conversation: Claude by the ID spot chose at launch,
 // Codex and agy by the most recent conversation in the worktree.
+// autoMode holds each harness's auto mode flags and the flags with which
+// a user picks another mode instead.
+var autoMode = map[string]struct{ flags, overrides []string }{
+	"claude": {[]string{"--permission-mode", "auto"}, []string{"--permission-mode", "--dangerously-skip-permissions"}},
+	"codex": {[]string{"--approve-for-me"}, []string{"--approve-for-me", "-a", "--ask-for-approval", "-s", "--sandbox",
+		"--full-auto", "--dangerously-bypass-approvals-and-sandbox"}},
+	"agy": {[]string{"--mode", "auto"}, []string{"--mode", "--dangerously-skip-permissions"}},
+}
+
+// args are the session's arguments, after the auto mode flags unless the
+// user chose a mode.
+func (s session) args() []string {
+	m := autoMode[s.Harness]
+	for _, a := range s.Args {
+		name, _, _ := strings.Cut(a, "=")
+		if slices.Contains(m.overrides, name) {
+			return s.Args
+		}
+	}
+	return append(slices.Clone(m.flags), s.Args...)
+}
+
 func (s session) command(resume bool) string {
+	args := s.args()
 	if !resume {
-		args := s.Args
 		if s.Harness == "claude" {
 			args = append([]string{"--session-id", s.ID}, args...)
 		}
@@ -71,15 +93,15 @@ func (s session) command(resume bool) string {
 		// --resume fails when the first session never got a message. Only
 		// that failure starts a new conversation: a signal (VM shutdown)
 		// must keep its status so no exit marker is written.
-		args := ""
-		if len(s.Args) > 0 {
-			args = " " + shellJoin(s.Args)
+		joined := ""
+		if len(args) > 0 {
+			joined = " " + shellJoin(args)
 		}
-		return fmt.Sprintf("claude --resume %[1]s%[2]s; rc=$?; if [ $rc -gt 0 ] && [ $rc -lt 128 ]; then claude --session-id %[1]s%[2]s; rc=$?; fi; (exit $rc)", s.ID, args)
+		return fmt.Sprintf("claude --resume %[1]s%[2]s; rc=$?; if [ $rc -gt 0 ] && [ $rc -lt 128 ]; then claude --session-id %[1]s%[2]s; rc=$?; fi; (exit $rc)", s.ID, joined)
 	case "codex":
-		return "codex resume --last"
+		return shellJoin(append([]string{"codex", "resume", "--last"}, args...))
 	default:
-		return "agy --continue"
+		return shellJoin(append([]string{"agy", "--continue"}, args...))
 	}
 }
 
@@ -129,6 +151,18 @@ func (a *App) startSession(ctx context.Context, harness, name string, args []str
 		a.say("reusing session %s", name)
 		return a.attachLoop(ctx, r, name)
 	}
+	// Two terminals starting the same name: only one gets the claim, and the
+	// other must not replace its branch or worktree.
+	claim := shellQuote(r.startingPath(name))
+	if _, err := a.remote(fmt.Sprintf(`set -e
+mkdir -p %[1]s
+if [ -e %[2]s ]; then echo "spot: session %[4]s exists" >&2; exit 3; fi
+if ! mkdir %[3]s 2>/dev/null; then
+  [ -n "$(find %[3]s -maxdepth 0 -mmin +10)" ] || { echo "spot: another terminal is starting session %[4]s" >&2; exit 3; }
+  touch %[3]s
+fi`, shellQuote("/data/work/"+r.name+"/.spot"), shellQuote(r.statePath(name)), claim, name)); err != nil {
+		return fmt.Errorf("claim session %s: %w", name, err)
+	}
 	if err := a.ensureMirror(r); err != nil {
 		return err
 	}
@@ -137,7 +171,9 @@ func (a *App) startSession(ctx context.Context, harness, name string, args []str
 		return err
 	}
 	branch := "spot/" + name
-	if err := a.gitToVM(r.root, "push", "-q", "--no-verify", a.mirrorURL(r), "HEAD:refs/heads/"+branch); err != nil {
+	// Without a state file a branch of that name is left from a start that
+	// failed, so it is replaced.
+	if err := a.gitToVM(r.root, "push", "-q", "--no-verify", a.mirrorURL(r), "+HEAD:refs/heads/"+branch); err != nil {
 		return fmt.Errorf("push HEAD to the VM: %w", err)
 	}
 	s := session{Harness: harness, Base: base, Args: args}
@@ -148,18 +184,22 @@ func (a *App) startSession(ctx context.Context, harness, name string, args []str
 	if err != nil {
 		return err
 	}
+	// The state file is written last, once the worktree is complete: a
+	// session exists only when it can be resumed as it was started.
 	w := r.work(name)
 	script := fmt.Sprintf(`set -e
 mkdir -p %[1]s
-git -C %[2]s worktree add -q %[3]s %[4]s
-printf '%%s' %[5]s > %[6]s`,
-		shellQuote("/data/work/"+r.name+"/.spot"), shellQuote(r.mirror()), shellQuote(w), shellQuote(branch),
-		shellQuote(string(state)), shellQuote(r.statePath(name)))
+if [ -d %[3]s ]; then git -C %[2]s worktree remove --force %[3]s; fi
+git -C %[2]s worktree add -q %[3]s %[4]s`,
+		shellQuote("/data/work/"+r.name+"/.spot"), shellQuote(r.mirror()), shellQuote(w), shellQuote(branch))
 	if _, err := a.remote(script); err != nil {
 		return fmt.Errorf("create worktree on the VM: %w", err)
 	}
 	if _, err := a.copyIncludes(r, "tar -x -C "+shellQuote(w)); err != nil {
 		return err
+	}
+	if _, err := a.remote(fmt.Sprintf("printf '%%s' %s > %s && rmdir %s", shellQuote(string(state)), shellQuote(r.statePath(name)), claim)); err != nil {
+		return fmt.Errorf("save the session state on the VM: %w", err)
 	}
 	if err := a.launch(r, name, s, false); err != nil {
 		return err
@@ -170,6 +210,24 @@ printf '%%s' %[5]s > %[6]s`,
 
 func (r repo) exitPath(name string) string {
 	return "/data/work/" + r.name + "/.spot/" + name + ".exit"
+}
+
+// finishingPath is the exit marker once a terminal has claimed finishing
+// the session, so a second terminal that saw the same exit leaves it alone.
+// A claim older than 10 minutes is from a finish that died.
+func (r repo) finishingPath(name string) string {
+	return "/data/work/" + r.name + "/.spot/" + name + ".finishing"
+}
+
+// startingPath is held while a terminal creates the session.
+func (r repo) startingPath(name string) string {
+	return "/data/work/" + r.name + "/.spot/" + name + ".starting"
+}
+
+// stoppedPath marks when spot-gc first saw the session stopped; empty
+// stopped sessions are removed 7 days later.
+func (r repo) stoppedPath(name string) string {
+	return "/data/work/" + r.name + "/.spot/" + name + ".stopped"
 }
 
 // launch starts the harness in tmux. The exit marker is written only when
@@ -263,6 +321,9 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 			case "removed":
 				a.say("session %s was removed", name)
 				return nil
+			case "finishing":
+				a.say("another terminal is finishing session %s", name)
+				return nil
 			case "ended":
 				a.say("%s ended without an exit status; spot attach %s starts it again", s.Harness, name)
 				return nil
@@ -292,7 +353,9 @@ func (a *App) prepareAttach(ctx context.Context, r repo, name string) (*session,
 	switch a.sessionState(r, name) {
 	case "exited":
 		return nil, a.finish(r, name, *s)
-	case "gone":
+	case "gone", "ended":
+		// ensureUp waited for the VM to be ready, so a session without its
+		// harness reads as ended here: preempted, or kept with changes.
 		a.say("resuming %s", name)
 		if err := a.launch(r, name, *s, true); err != nil {
 			return nil, err
@@ -304,8 +367,13 @@ func (a *App) prepareAttach(ctx context.Context, r repo, name string) (*session,
 // sessionState is running (harness in tmux), exited (harness quit by
 // itself), gone (killed with the VM, resumable) or "" when unreachable.
 func (a *App) sessionState(r repo, name string) string {
-	out, err := a.remote(fmt.Sprintf("if tmux has-session -t %s 2>/dev/null; then echo running; elif [ -e %s ]; then echo exited; elif [ ! -e %s ]; then echo removed; elif [ -e /run/spot/ready ]; then echo ended; else echo gone; fi",
-		r.tmuxTarget(name), shellQuote(r.exitPath(name)), shellQuote(r.statePath(name))))
+	out, err := a.remote(fmt.Sprintf(`if tmux has-session -t %[1]s 2>/dev/null; then echo running
+elif [ -e %[2]s ] || [ -n "$(find %[3]s -mmin +10 2>/dev/null)" ]; then echo exited
+elif [ -e %[3]s ]; then echo finishing
+elif [ ! -e %[4]s ]; then echo removed
+elif [ -e /run/spot/ready ]; then echo ended
+else echo gone; fi`,
+		r.tmuxTarget(name), shellQuote(r.exitPath(name)), shellQuote(r.finishingPath(name)), shellQuote(r.statePath(name))))
 	if err != nil {
 		return ""
 	}
@@ -375,6 +443,11 @@ func (a *App) preemptedSince(ctx context.Context, inst *compute.Instance, since 
 	if err != nil {
 		return false
 	}
+	// Only a preemption after the VM's last start explains that it is down:
+	// when someone started it again since, a later stop was the idle stop.
+	if started, err := time.Parse(time.RFC3339, inst.LastStartTimestamp); err == nil && started.After(since) {
+		since = started
+	}
 	for _, op := range ops.Items {
 		if t, err := time.Parse(time.RFC3339, op.InsertTime); err == nil && t.After(since) {
 			return true
@@ -389,9 +462,21 @@ func (a *App) preemptedSince(ctx context.Context, inst *compute.Instance, since 
 // worktree's HEAD when that only adds commits; when the two diverged, HEAD
 // is kept as spot/<name>-head, so neither tip loses its ref.
 func (a *App) finish(r repo, name string, s session) error {
+	finished := false
 	branch, head := "spot/"+name, "spot/"+name+"-head"
+	// The claim's last line names its owner. A claim older than 10 minutes
+	// can be taken over, so every later step checks it still owns it.
+	token := newUUID()[:12]
+	owned := fmt.Sprintf(`[ "$(tail -n1 %s 2>/dev/null)" = %s ]`, shellQuote(r.finishingPath(name)), token)
+	defer func() {
+		// A failed finish hands the session back, so spot attach retries it.
+		if !finished {
+			_, _ = a.remote(fmt.Sprintf("%s && mv %s %s", owned, shellQuote(r.finishingPath(name)), shellQuote(r.exitPath(name))))
+		}
+	}()
 	out, err := a.remote(fmt.Sprintf(`set -e
-w=%[1]s; m=%[2]s; b=refs/heads/%[3]s; x=refs/heads/%[4]s
+w=%[1]s; m=%[2]s; b=refs/heads/%[3]s; x=refs/heads/%[4]s; c=%[7]s
+if mv %[6]s "$c" 2>/dev/null || [ -n "$(find "$c" -mmin +10 2>/dev/null)" ]; then echo %[8]s >> "$c"; else echo busy; exit 0; fi
 st=$(git -C "$w" status --porcelain --untracked-files=all)
 h=$(git -C "$w" rev-parse HEAD)
 t=$(git -C "$m" rev-parse -q --verify "$b" || true)
@@ -400,11 +485,16 @@ if [ -z "$t" ] || git -C "$m" merge-base --is-ancestor "$t" "$h"; then git -C "$
 elif ! git -C "$m" merge-base --is-ancestor "$h" "$t"; then git -C "$m" update-ref "$x" "$h"; diverged=1; fi
 refs="$b"; [ "$diverged" = 1 ] && refs="$b $x"
 ahead=$(git -C "$m" rev-list --count $refs ^%[5]s)
-rc=$(cat %[6]s 2>/dev/null || echo 0)
+rc=$(head -n1 "$c")
 echo "$(printf '%%s' "$st" | grep -c . || true) $ahead $rc $diverged"`,
-		shellQuote(r.work(name)), shellQuote(r.mirror()), branch, head, s.Base, shellQuote(r.exitPath(name))))
+		shellQuote(r.work(name)), shellQuote(r.mirror()), branch, head, s.Base, shellQuote(r.exitPath(name)), shellQuote(r.finishingPath(name)), token))
 	if err != nil {
 		return fmt.Errorf("worktree status: %w", err)
+	}
+	if strings.TrimSpace(out) == "busy" {
+		finished = true
+		a.say("another terminal is finishing session %s", name)
+		return nil
 	}
 	var dirty, ahead, rc, diverged int
 	if n, err := fmt.Sscan(out, &dirty, &ahead, &rc, &diverged); n != 4 {
@@ -428,14 +518,19 @@ echo "$(printf '%%s' "$st" | grep -c . || true) $ahead $rc $diverged"`,
 	if dirty > 0 {
 		// Without the exit marker the session is stopped, and spot attach
 		// resumes the harness instead of finishing it again.
-		if _, err := a.remote("rm -f " + shellQuote(r.exitPath(name))); err != nil {
-			return err
+		if _, err := a.remote(owned + " && rm -f " + shellQuote(r.finishingPath(name))); err != nil {
+			return fmt.Errorf("another terminal took over finishing session %s: %w", name, err)
 		}
+		finished = true
 		a.say("%d uncommitted change(s) kept on the VM in %s; spot attach %s resumes, spot rm %s discards", dirty, r.work(name), name, name)
 		return nil
 	}
 	// Clean and fetched: force also removes submodules and read-only build output.
-	return a.removeSession(r, name, true)
+	if err := a.removeSession(r, name, true, owned); err != nil {
+		return err
+	}
+	finished = true
+	return nil
 }
 
 // fetchBranch fetches a VM branch into the local branch of the same name,
@@ -455,21 +550,27 @@ func (a *App) fetchBranch(r repo, ref string) error {
 
 // removeSession removes the session's worktree, state and branch on the VM.
 // Without force a worktree with changes is kept, and so is the state.
-func (a *App) removeSession(r repo, name string, force bool) error {
+// removeSession removes the session; guard, when set, is a VM shell test that
+// must still hold.
+func (a *App) removeSession(r repo, name string, force bool, guard string) error {
 	flag := ""
 	if force {
 		flag = "--force "
 	}
+	if guard == "" {
+		guard = "true"
+	}
 	script := fmt.Sprintf(`set -e
+%[11]s || { echo "spot: another terminal took over session %[12]s" >&2; exit 3; }
 tmux kill-session -t %[1]s 2>/dev/null || true
 if [ -d %[3]s ]; then git -C %[2]s worktree remove %[6]s%[3]s; fi
 git -C %[2]s worktree prune
 for br in %[7]s %[8]s; do
   if git -C %[2]s rev-parse -q --verify "refs/heads/$br" >/dev/null; then git -C %[2]s branch -q -D "$br"; fi
 done
-rm -f %[4]s %[5]s`,
+rm -f %[4]s %[5]s %[9]s %[10]s`,
 		r.tmuxTarget(name), shellQuote(r.mirror()), shellQuote(r.work(name)), shellQuote(r.statePath(name)), shellQuote(r.exitPath(name)), flag,
-		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"))
+		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"), shellQuote(r.finishingPath(name)), shellQuote(r.stoppedPath(name)), guard, name)
 	if _, err := a.remote(script); err != nil {
 		return fmt.Errorf("remove session %s: %w", name, err)
 	}

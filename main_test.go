@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,18 +19,23 @@ func TestShellQuote(t *testing.T) {
 
 func TestSessionCommand(t *testing.T) {
 	claude := session{Harness: "claude", ID: "1234", Args: []string{"--model", "opus 5"}}
-	assert.Equal(t, `claude --session-id 1234 --model 'opus 5'`, claude.command(false))
+	assert.Equal(t, `claude --session-id 1234 --permission-mode auto --model 'opus 5'`, claude.command(false))
 	// Falls back to a new conversation only when --resume itself failed, not
 	// when a signal (VM shutdown) killed it; the exit status is kept.
-	assert.Equal(t, `claude --resume 1234 --model 'opus 5'; rc=$?; if [ $rc -gt 0 ] && [ $rc -lt 128 ]; then claude --session-id 1234 --model 'opus 5'; rc=$?; fi; (exit $rc)`, claude.command(true))
+	assert.Equal(t, `claude --resume 1234 --permission-mode auto --model 'opus 5'; rc=$?; if [ $rc -gt 0 ] && [ $rc -lt 128 ]; then claude --session-id 1234 --permission-mode auto --model 'opus 5'; rc=$?; fi; (exit $rc)`, claude.command(true))
 
-	codex := session{Harness: "codex"}
-	assert.Equal(t, `codex`, codex.command(false))
-	assert.Equal(t, `codex resume --last`, codex.command(true))
+	codex := session{Harness: "codex", Args: []string{"-m", "o3"}}
+	assert.Equal(t, `codex --approve-for-me -m o3`, codex.command(false))
+	assert.Equal(t, `codex resume --last --approve-for-me -m o3`, codex.command(true))
 
-	agy := session{Harness: "agy", Args: []string{"-p", "x"}}
-	assert.Equal(t, `agy -p x`, agy.command(false))
-	assert.Equal(t, `agy --continue`, agy.command(true))
+	agy := session{Harness: "agy", Args: []string{"--model", "carbon"}}
+	assert.Equal(t, `agy --mode auto --model carbon`, agy.command(false))
+	assert.Equal(t, `agy --continue --mode auto --model carbon`, agy.command(true))
+
+	// A mode the user chose replaces auto mode.
+	assert.Equal(t, `claude --session-id 1 --permission-mode plan`, session{Harness: "claude", ID: "1", Args: []string{"--permission-mode", "plan"}}.command(false))
+	assert.Equal(t, `codex -s read-only`, session{Harness: "codex", Args: []string{"-s", "read-only"}}.command(false))
+	assert.Equal(t, `agy --mode=plan`, session{Harness: "agy", Args: []string{"--mode=plan"}}.command(false))
 }
 
 func TestTmuxName(t *testing.T) {
@@ -74,4 +80,46 @@ func TestSnapshot(t *testing.T) {
 	assert.Equal(t, git("rev-parse", "HEAD"), git("rev-parse", commit+"^"))
 	assert.Equal(t, staged, git("diff", "--cached", "--name-only"))
 	assert.Equal(t, "?? b", git("status", "--porcelain", "--untracked-files=all", "b"))
+}
+
+func TestSSHKeyIsCreatedOnceAndReused(t *testing.T) {
+	a := &App{dir: t.TempDir()}
+	first, err := a.sshKey()
+	require.NoError(t, err)
+	second, err := a.sshKey()
+	require.NoError(t, err)
+	assert.Equal(t, first, second)
+	pub, err := os.ReadFile(filepath.Join(a.dir, "id_ed25519.pub"))
+	require.NoError(t, err)
+	assert.Equal(t, first, string(pub))
+}
+
+func TestSnapshotWithoutCommitsAndWithoutFilters(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GIT_COMMITTER_NAME", "t")
+	t.Setenv("GIT_COMMITTER_EMAIL", "t@t")
+	t.Setenv("GIT_AUTHOR_NAME", "t")
+	t.Setenv("GIT_AUTHOR_EMAIL", "t@t")
+	git := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(out))
+		return strings.TrimSpace(string(out))
+	}
+	ran := filepath.Join(t.TempDir(), "filter-ran")
+	git("init", "-q")
+	git("config", "filter.x.clean", "touch "+ran+"; tr a-z A-Z")
+	git("config", "filter.x.required", "true")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ".gitattributes"), []byte("*.txt filter=x\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hi\n"), 0o644))
+
+	commit, err := snapshot(dir)
+	require.NoError(t, err)
+
+	assert.Equal(t, ".gitattributes\na.txt", git("ls-tree", "--name-only", commit))
+	assert.Equal(t, "hi", git("show", commit+":a.txt"))
+	assert.Equal(t, "", git("log", "--format=%P", "-1", commit))
+	_, err = os.Stat(ran)
+	assert.ErrorIs(t, err, fs.ErrNotExist)
 }

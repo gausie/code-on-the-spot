@@ -97,7 +97,10 @@ func run(ctx context.Context, args []string) (int, error) {
 	case args[0] == "tunnel" && len(args) == 5:
 		// The SSH ProxyCommand; not for people. It names the VM itself, so a
 		// config edit cannot redirect a running attach to another VM.
-		return 1, tunnel(ctx, dir, args[1], args[2], args[3], args[4])
+		if err := tunnel(ctx, dir, args[1], args[2], args[3], args[4]); err != nil {
+			return 1, err
+		}
+		return 0, nil
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -159,7 +162,7 @@ func run(ctx context.Context, args []string) (int, error) {
 		if cmd == "ls" {
 			return 0, a.listSessions(r)
 		}
-		return 0, a.removeSession(r, rest[0], true)
+		return 0, a.removeSession(r, rest[0], true, "")
 	case cmd == "run":
 		if len(rest) > 0 && rest[0] == "--" {
 			rest = rest[1:]

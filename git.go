@@ -139,7 +139,9 @@ if [ -n "$origin" ]; then git -C "$m" fetch -q origin || echo "spot: fetching or
 	if err != nil {
 		return fmt.Errorf("mirror: %w", err)
 	}
-	if strings.TrimSpace(out) == "new" {
+	// A repository without commits has no history yet; spot run sends its
+	// snapshot on its own.
+	if _, err := gitOut(r.root, "rev-parse", "-q", "--verify", "HEAD"); strings.TrimSpace(out) == "new" && err == nil {
 		a.say("uploading %s history to the VM (once)", r.name)
 		return a.gitToVM(r.root, "push", "-q", "--no-verify", a.mirrorURL(r), "HEAD:refs/heads/spot/base")
 	}
@@ -164,7 +166,7 @@ func (a *App) copyIncludes(r repo, remote string) (bool, error) {
 	if list == "" {
 		return false, nil
 	}
-	tar := exec.Command("tar", "-c", "--null", "-T", "-")
+	tar := exec.Command("tar", "-c", "--no-xattrs", "--no-mac-metadata", "--null", "-T", "-")
 	tar.Dir = r.root
 	// No AppleDouble ._ files for extended attributes: they would show up as
 	// untracked files in the worktree.

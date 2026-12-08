@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -127,43 +128,42 @@ func (a *App) open(ctx context.Context, remotePort, localPort int) error {
 	if err := a.ensureUp(ctx); err != nil {
 		return err
 	}
-	// A port someone else listens on would get the browser visit instead.
+	// spot holds the port from the start, so nothing else can take it between
+	// the check and the forward; each connection is carried by its own
+	// stream over the shared SSH connection.
 	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", localPort))
 	if err != nil {
 		return fmt.Errorf("local port %d is taken: %w", localPort, err)
 	}
-	_ = l.Close()
-	spec := fmt.Sprintf("127.0.0.1:%d:localhost:%d", localPort, remotePort)
-	ssh := a.ssh([]string{"-N", "-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-L", spec}, "")
-	ssh.Stderr = os.Stderr
-	if err := ssh.Start(); err != nil {
-		return err
-	}
-	exited := make(chan error, 1)
-	go func() { exited <- ssh.Wait() }()
-	for {
-		select {
-		case err := <-exited:
-			return fmt.Errorf("forward failed: %w", err)
-		case <-ctx.Done():
-			_ = ssh.Process.Kill()
-			return nil
-		case <-time.After(250 * time.Millisecond):
-		}
-		if c, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", localPort)); err == nil {
-			_ = c.Close()
-			break
-		}
-	}
+	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
+	defer stop()
 	url := fmt.Sprintf("http://127.0.0.1:%d", localPort)
 	_ = exec.Command("open", url).Run()
 	a.say("VM port %d is at %s; Ctrl-C ends the forward", remotePort, url)
-	select {
-	case err := <-exited:
-		return err
-	case <-ctx.Done():
-		_ = ssh.Process.Kill()
-		return nil
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go func() {
+			defer c.Close()
+			cmd := a.ssh([]string{"-W", fmt.Sprintf("localhost:%d", remotePort)}, "")
+			cmd.Stdout, cmd.Stderr = c, os.Stderr
+			// A pipe rather than c as stdin: Wait would otherwise wait for
+			// the browser to close first.
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				return
+			}
+			if err := cmd.Start(); err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(stdin, c); _ = stdin.Close() }()
+			_ = cmd.Wait()
+		}()
 	}
 }
 
@@ -210,11 +210,14 @@ type forwarding struct {
 	ctl    string // control socket of the master
 	sock   string // this attach's cua-driver socket on the VM, "" without cua-driver
 	master *exec.Cmd
+	// alive is the master's stdin. Its remote command reads until EOF, so
+	// when spot dies, even by SIGKILL, the master's session ends with it.
+	alive io.WriteCloser
 }
 
 func (a *App) startForwarding() (*forwarding, error) {
 	f := &forwarding{ctl: filepath.Join(a.dir, fmt.Sprintf("attach-%d", os.Getpid()))}
-	flags := []string{"-M", "-N", "-o", "ControlPath=" + f.ctl, "-o", "ControlPersist=no", "-o", "ExitOnForwardFailure=yes"}
+	flags := []string{"-M", "-T", "-o", "ControlPath=" + f.ctl, "-o", "ControlPersist=no", "-o", "ExitOnForwardFailure=yes"}
 	local := cuaSocket()
 	if local != "" {
 		// Each attach forwards to its own path and points the harnesses'
@@ -223,9 +226,14 @@ func (a *App) startForwarding() (*forwarding, error) {
 		f.sock = fmt.Sprintf("/run/spot/cua-%s.sock", newUUID()[:8])
 		flags = append(flags, "-R", f.sock+":"+local)
 	}
-	f.master = a.ssh(flags, "")
+	f.master = a.ssh(flags, "cat >/dev/null")
 	var stderr strings.Builder
 	f.master.Stderr = &stderr
+	alive, err := f.master.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	f.alive = alive
 	if err := f.master.Start(); err != nil {
 		return nil, err
 	}
@@ -250,6 +258,7 @@ func (a *App) startForwarding() (*forwarding, error) {
 
 // stop ends the master and with it every forward and forwarded stream.
 func (f *forwarding) stop() {
+	_ = f.alive.Close()
 	_ = f.master.Process.Kill()
 	_ = os.Remove(f.ctl)
 }

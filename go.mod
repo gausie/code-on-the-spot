@@ -3,7 +3,7 @@ module github.com/jensneuse/code-on-the-spot
 go 1.26.0
 
 require (
-	github.com/keybase/go-keychain v0.0.1
+	github.com/coder/websocket v1.8.16
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/crypto v0.60.0
 	golang.org/x/oauth2 v0.38.0

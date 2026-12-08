@@ -61,7 +61,7 @@ func (a *App) waitZoneOp(ctx context.Context, op *compute.Operation) error {
 // checkNAT checks the Cloud NAT that gives the VM outbound internet access,
 // so it needs no public IP and nothing can reach it from the internet. The
 // NAT is set up once by an administrator (README, Google Cloud setup).
-func (a *App) checkNAT(ctx context.Context) error {
+func (a *App) checkNAT(ctx context.Context, subnet string) error {
 	region := a.cfg.Zone[:strings.LastIndex(a.cfg.Zone, "-")]
 	router, err := a.gce.Routers.Get(a.cfg.Project, region, natRouter).Context(ctx).Do()
 	if isNotFound(err) {
@@ -70,22 +70,53 @@ func (a *App) checkNAT(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if len(router.Nats) == 0 {
-		return fmt.Errorf("router %s has no NAT; the VM would have no internet access", natRouter)
+	if !strings.HasSuffix(router.Network, "/networks/default") {
+		return fmt.Errorf("router %s is on network %s, not the default network", natRouter, router.Network)
 	}
-	return nil
+	for _, nat := range router.Nats {
+		// A private NAT gives no internet access.
+		if nat.Type == "PRIVATE" {
+			continue
+		}
+		switch nat.SourceSubnetworkIpRangesToNat {
+		case "ALL_SUBNETWORKS_ALL_IP_RANGES", "ALL_SUBNETWORKS_ALL_PRIMARY_IP_RANGES":
+			return nil
+		case "LIST_OF_SUBNETWORKS":
+			for _, sn := range nat.Subnetworks {
+				// The VM's address is the subnet's primary range.
+				if strings.HasSuffix(sn.Name, "/"+subnet) &&
+					(slices.Contains(sn.SourceIpRangesToNat, "ALL_IP_RANGES") || slices.Contains(sn.SourceIpRangesToNat, "PRIMARY_IP_RANGE")) {
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("the NAT of router %s does not cover %s; the VM would have no internet access", natRouter, subnet)
+}
+
+// defaultSubnet is the default network's subnet in the configured zone's
+// region, as the tail of its URL.
+func (a *App) defaultSubnet() string {
+	return "regions/" + a.cfg.Zone[:strings.LastIndex(a.cfg.Zone, "-")] + "/subnetworks/default"
 }
 
 // dropPublicIP removes the public IP of a VM created with one.
 // It also checks the NAT on every connect: without it a private VM has no
 // internet access.
 func (a *App) dropPublicIP(ctx context.Context, inst *compute.Instance) error {
-	if err := a.checkNAT(ctx); err != nil {
-		return err
-	}
 	for _, nic := range inst.NetworkInterfaces {
-		if len(nic.AccessConfigs) > 0 && !strings.HasSuffix(nic.Network, "/networks/default") {
-			return fmt.Errorf("the VM is on network %s; spot's NAT covers only the default network", nic.Network)
+		if !strings.HasSuffix(nic.Network, "/networks/default") {
+			return fmt.Errorf("the VM is on network %s; spot's NAT and firewall cover only the default network", nic.Network)
+		}
+		if len(nic.Ipv6AccessConfigs) > 0 {
+			return fmt.Errorf("the VM has an external IPv6 address on %s; remove it, spot keeps the VM unreachable from the internet", nic.Name)
+		}
+		i := strings.Index(nic.Subnetwork, "regions/")
+		if i < 0 {
+			return fmt.Errorf("the VM's interface %s has no subnet (a legacy network); spot needs the default VPC network", nic.Name)
+		}
+		if err := a.checkNAT(ctx, nic.Subnetwork[i:]); err != nil {
+			return err
 		}
 		for _, ac := range nic.AccessConfigs {
 			op, err := a.gce.Instances.DeleteAccessConfig(a.cfg.Project, a.cfg.Zone, inst.Name, ac.Name, nic.Name).Context(ctx).Do()
@@ -131,10 +162,19 @@ func (a *App) budgetExceeded(ctx context.Context) (string, error) {
 // exists and the default network's open rules are gone. An administrator
 // sets this up once (README, Google Cloud setup).
 func (a *App) checkFirewall(ctx context.Context) error {
-	if _, err := a.gce.Firewalls.Get(a.cfg.Project, firewallName).Context(ctx).Do(); isNotFound(err) {
+	fw, err := a.gce.Firewalls.Get(a.cfg.Project, firewallName).Context(ctx).Do()
+	if isNotFound(err) {
 		return fmt.Errorf("firewall rule %s is missing; create it as described in the README", firewallName)
 	} else if err != nil {
 		return err
+	}
+	// A rule of that name that allows more is not spot's.
+	ok := fw.Direction == "INGRESS" && !fw.Disabled && strings.HasSuffix(fw.Network, "/networks/default") &&
+		slices.Equal(fw.SourceRanges, []string{iapRange}) && slices.Equal(fw.TargetTags, []string{networkTag}) &&
+		len(fw.SourceTags) == 0 && len(fw.Allowed) == 1 && fw.Allowed[0].IPProtocol == "tcp" &&
+		slices.Equal(fw.Allowed[0].Ports, []string{"22"})
+	if !ok {
+		return fmt.Errorf("firewall rule %s allows more than SSH from IAP to %s; recreate it as described in the README", firewallName, networkTag)
 	}
 	for _, name := range []string{"default-allow-ssh", "default-allow-rdp", "default-allow-icmp", "default-allow-internal"} {
 		_, err := a.gce.Firewalls.Get(a.cfg.Project, name).Context(ctx).Do()
@@ -149,7 +189,7 @@ func (a *App) checkFirewall(ctx context.Context) error {
 }
 
 func (a *App) createInstance(ctx context.Context) error {
-	if err := a.checkNAT(ctx); err != nil {
+	if err := a.checkNAT(ctx, a.defaultSubnet()); err != nil {
 		return err
 	}
 	if err := a.checkFirewall(ctx); err != nil {
@@ -159,10 +199,16 @@ func (a *App) createInstance(ctx context.Context) error {
 	diskType := zone + "/diskTypes/" + a.cfg.DiskType
 	dataName := a.cfg.Name + dataDiskSuffix
 	data := &compute.AttachedDisk{DeviceName: "data", AutoDelete: false}
-	if _, err := a.gce.Disks.Get(a.cfg.Project, a.cfg.Zone, dataName).Context(ctx).Do(); err == nil {
+	if disk, err := a.gce.Disks.Get(a.cfg.Project, a.cfg.Zone, dataName).Context(ctx).Do(); err == nil {
+		// Only spot's own disk is attached and mounted as /data.
+		if disk.Labels["spot"] != "data" {
+			return fmt.Errorf("disk %s exists without the label spot=data; if it is spot's data disk, label it with your own login: "+
+				"gcloud compute disks add-labels %s --labels=spot=data --zone=%s --project=%s", dataName, dataName, a.cfg.Zone, a.cfg.Project)
+		}
 		data.Source = zone + "/disks/" + dataName
 	} else if isNotFound(err) {
-		data.InitializeParams = &compute.AttachedDiskInitializeParams{DiskName: dataName, DiskSizeGb: a.cfg.DataGB, DiskType: diskType}
+		data.InitializeParams = &compute.AttachedDiskInitializeParams{DiskName: dataName, DiskSizeGb: a.cfg.DataGB, DiskType: diskType,
+			Labels: map[string]string{"spot": "data"}}
 	} else {
 		return err
 	}

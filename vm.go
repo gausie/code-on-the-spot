@@ -24,17 +24,17 @@ const sshHost = "spot-vm"
 
 // errVMStopped is returned by ensureUp when the VM is stopped and starting
 // it was not allowed (a reconnect must not undo an idle stop).
+var errNoHostKeys = errors.New("the VM has not published its host keys yet")
+
 var errVMStopped = errors.New("the VM is stopped")
 
 // sshKey returns the public half of spot's own key, creating it on first use.
 func (a *App) sshKey() (string, error) {
 	priv := filepath.Join(a.dir, "id_ed25519")
-	if pub, err := os.ReadFile(priv + ".pub"); err == nil {
-		return string(pub), nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return "", err
+	if pub, err := publicKeyOf(priv); !errors.Is(err, fs.ErrNotExist) {
+		return pub, err
 	}
-	pubKey, privKey, err := ed25519.GenerateKey(rand.Reader)
+	_, privKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return "", err
 	}
@@ -42,15 +42,41 @@ func (a *App) sshKey() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sshPub, err := ssh.NewPublicKey(pubKey)
+	tmp, err := os.CreateTemp(a.dir, ".key-*")
 	if err != nil {
 		return "", err
 	}
-	pub := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub))) + " spot\n"
-	if err := os.WriteFile(priv, pem.EncodeToMemory(block), 0o600); err != nil {
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(pem.EncodeToMemory(block)); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	// Link fails when another spot process created the key first; both then
+	// use that one.
+	if err := os.Link(tmp.Name(), priv); err != nil && !errors.Is(err, fs.ErrExist) {
+		return "", err
+	}
+	pub, err := publicKeyOf(priv)
+	if err != nil {
 		return "", err
 	}
 	return pub, os.WriteFile(priv+".pub", []byte(pub), 0o644)
+}
+
+// publicKeyOf derives the authorized_keys line from the private key file.
+func publicKeyOf(priv string) (string, error) {
+	data, err := os.ReadFile(priv)
+	if err != nil {
+		return "", err
+	}
+	signer, err := ssh.ParsePrivateKey(data)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", priv, err)
+	}
+	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))) + " spot\n", nil
 }
 
 // writeSSHConfig points the spot-vm host at the instance through an IAP
@@ -97,10 +123,6 @@ func (a *App) remote(script string) (string, error) {
 
 // ensureUp creates or starts the VM and waits until it accepts commands.
 func (a *App) ensureUp(ctx context.Context) error {
-	// Every SSH connection goes through gcloud's IAP tunnel.
-	if _, err := exec.LookPath("gcloud"); err != nil {
-		return fmt.Errorf("gcloud is not installed: %w", err)
-	}
 	if flag, err := a.budgetExceeded(ctx); err != nil {
 		return err
 	} else if flag != "" {
@@ -125,6 +147,10 @@ func (a *App) ensureUp(ctx context.Context) error {
 			return fmt.Errorf("the VM %s disappeared after creation", a.cfg.Name)
 		}
 	}
+	// spot reconfigures and starts only a VM it created.
+	if inst.Labels["spot"] != "vm" {
+		return fmt.Errorf("instance %s exists without the label spot=vm; it is not spot's VM", inst.Name)
+	}
 	if err := a.syncMetadata(ctx, inst); err != nil {
 		return fmt.Errorf("update metadata: %w", err)
 	}
@@ -136,6 +162,10 @@ func (a *App) ensureUp(ctx context.Context) error {
 		case "TERMINATED", "STOPPED", "SUSPENDED":
 			if !a.allowStart {
 				return errVMStopped
+			}
+			// The rule may have changed since the VM was created.
+			if err := a.checkFirewall(ctx); err != nil {
+				return err
 			}
 			a.say("starting %s", a.cfg.Name)
 			if err := a.startInstance(ctx, inst.Status == "SUSPENDED"); err != nil {
@@ -235,6 +265,9 @@ func (a *App) pinHostKeys(ctx context.Context, inst *compute.Instance) error {
 		return nil
 	}
 	attrs, err := a.gce.Instances.GetGuestAttributes(a.cfg.Project, a.cfg.Zone, inst.Name).QueryPath("hostkeys/").Context(ctx).Do()
+	if isNotFound(err) {
+		return errNoHostKeys
+	}
 	if err != nil {
 		return err
 	}
@@ -249,7 +282,7 @@ func (a *App) pinHostKeys(ctx context.Context, inst *compute.Instance) error {
 		}
 	}
 	if len(lines) == 0 {
-		return errors.New("the VM has not published its host keys yet")
+		return errNoHostKeys
 	}
 	// Written whole or not at all: a partial file would pin a partial key set.
 	tmp, err := os.CreateTemp(a.dir, "known_hosts-*")
@@ -272,11 +305,19 @@ func (a *App) waitReady(ctx context.Context, inst *compute.Instance) error {
 	said := false
 	for {
 		// The VM may go down while we wait (idle stop, preemption).
-		if cur, err := a.instance(ctx); err == nil && (cur == nil || cur.Status != "RUNNING") {
+		cur, err := a.instance(ctx)
+		if err == nil && (cur == nil || cur.Status != "RUNNING") {
 			return errVMStopped
 		}
 		var stderr strings.Builder
-		err := a.pinHostKeys(ctx, inst)
+		err = a.pinHostKeys(ctx, inst)
+		// The startup script publishes the host keys within seconds of boot;
+		// a VM that booted with an older spot's script never does.
+		if errors.Is(err, errNoHostKeys) && cur != nil {
+			if started, perr := time.Parse(time.RFC3339, cur.LastStartTimestamp); perr == nil && time.Since(started) > 5*time.Minute {
+				return errors.New("the VM booted without publishing its host keys (an older spot's startup script); restart it: spot down && spot up")
+			}
+		}
 		if err == nil {
 			probe := a.ssh([]string{"-o", "ConnectTimeout=20"}, "test -f /run/spot/ready")
 			probe.Stderr = &stderr
@@ -341,6 +382,9 @@ func (a *App) down(ctx context.Context) error {
 	inst, err := a.instance(ctx)
 	if err != nil || inst == nil {
 		return err
+	}
+	if inst.Labels["spot"] != "vm" {
+		return fmt.Errorf("instance %s exists without the label spot=vm; it is not spot's VM", inst.Name)
 	}
 	if inst.Status == "TERMINATED" {
 		a.say("%s is already stopped", a.cfg.Name)

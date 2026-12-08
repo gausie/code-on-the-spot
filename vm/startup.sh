@@ -43,7 +43,7 @@ date +%s > /run/spot/last-active
 # failed install must not leave the VM running and billing.
 systemd-run --unit=spot-boot-deadline --on-active=45min /bin/systemctl poweroff
 
-version=5
+version=7
 set -o pipefail
 if [[ $(cat /var/lib/spot/installed 2>/dev/null) != "$version" ]]; then
   # needrestart would restart journald and the guest agent in the middle of this script.
@@ -155,7 +155,25 @@ dir=$1; shift
 echo "$dir" > "/run/spot/jobs/$$"
 trap 'rm -f /run/spot/jobs/$$' EXIT
 cd "$dir" || exit 1
-if [ $# -eq 1 ]; then bash -c "$1"; else "$@"; fi
+run() { if [ $# -eq 1 ]; then bash -c "$1"; else "$@"; fi; }
+[ -t 0 ] && { run "$@"; exit; }
+# Without a terminal, a dropped connection sends no hangup: the command runs
+# in its own process group, which is killed once this script's parent (the
+# SSH session) is gone.
+parent=$PPID
+set -m
+run "$@" <&0 &
+pid=$!
+set +m
+# The watcher holds neither the caller's pipes nor spot-run's slot lock.
+( while sleep 2; do
+    [ "$(ps -o ppid= -p $$ | tr -d ' ')" = "$parent" ] && continue
+    kill -TERM -- "-$pid" 2>/dev/null; sleep 10; kill -KILL -- "-$pid" 2>/dev/null; exit
+  done ) </dev/null >/dev/null 2>&1 9>&- &
+watcher=$!
+wait "$pid"; rc=$?
+kill "$watcher" 2>/dev/null
+exit $rc
 EOF
 chmod 755 /usr/local/bin/spot-exec
 
@@ -175,6 +193,21 @@ for n in "" -2 -3 -4 -5 -6 -7 -8; do
   if flock -n 9; then w=$base$n; break; fi
 done
 [ -n "$w" ] || { echo "spot: all run worktrees of this checkout are busy" >&2; exit 75; }
+# Files the previous run's includes added go first: a file removed on the Mac
+# must not linger in the slot. Tracked ones come back with the checkout.
+# Only paths that still resolve inside the slot: a job may have replaced a
+# directory with a symlink.
+if [ -d "$w" ] && [ -f "$w.includes" ]; then
+  root=$(realpath "$w")
+  while IFS= read -r f; do
+    p=$(realpath -ms -- "$w/$f"); dir=$(realpath -m -- "$(dirname "$p")")
+    case "$dir/" in "$root"/*) [ -d "$p" ] || rm -f -- "$p";; esac
+  done < "$w.includes"
+elif [ -d "$w" ]; then
+  # A slot from before the manifest: its ignored files are unknown.
+  git -C "$w" clean -ffdxq
+fi
+rm -f "$w.includes"
 if [ -d "$w" ]; then
   touch "$w"
   git -C "$w" checkout -q --force --detach "$commit"
@@ -183,7 +216,12 @@ else
   git -C "$m" worktree add -q --detach "$w" "$commit"
 fi
 [ "$(git -C "$w" rev-parse HEAD)" = "$commit" ]
-if [ -n "$inc" ]; then tar -x -C "$w" -f "$inc"; rm -f "$inc"; fi
+if [ -f "$w/.gitmodules" ]; then
+  git -C "$w" submodule update -q --init --recursive --force ||
+    { echo "spot: cannot check out the submodules on the VM" >&2; exit 1; }
+  git -C "$w" submodule foreach -q --recursive 'git clean -ffdq'
+fi
+if [ -n "$inc" ]; then tar -t -f "$inc" > "$w.includes"; tar -x -C "$w" -f "$inc"; rm -f "$inc"; fi
 exec /usr/local/bin/spot-exec "$w/$rel" "$@"
 EOF
 chmod 755 /usr/local/bin/spot-run
@@ -199,6 +237,15 @@ idle=$(md instance/attributes/spot-idle-minutes); idle=${idle:-20}
 maxh=$(md instance/attributes/spot-max-hours); maxh=${maxh:-24}
 now=$(date +%s)
 up=$(cut -d. -f1 /proc/uptime)
+# The cua-driver link points at a socket a terminal forwards; when that
+# transport died, it moves to another live one, or goes.
+live() { timeout 2 python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' "$1" 2>/dev/null; }
+if [ -L /run/spot/cua-driver.sock ] && ! live /run/spot/cua-driver.sock; then
+  rm -f /run/spot/cua-driver.sock
+  for s in /run/spot/cua-*.sock; do
+    [ -S "$s" ] && live "$s" && { sudo -u spot ln -sfn "$s" /run/spot/cua-driver.sock; break; }
+  done
+fi
 if [ -n "$(md project/attributes/spot-budget-exceeded)" ]; then
   log "budget exceeded, powering off"; systemctl poweroff; exit
 fi
@@ -266,19 +313,27 @@ EOF
 # when its harness is not running and it holds nothing: no uncommitted
 # changes and no commits beyond its base. That applies right away when the
 # harness exited (the terminal closed before spot could clean up) and after
-# 7 days for stopped sessions. Sessions with work stay until `spot attach`
+# 7 days after spot-gc first saw the session stopped. Sessions with work stay until `spot attach`
 # fetches it or `spot rm` discards it. `spot run` worktrees unused for 14 days
 # are removed.
 cat > /usr/local/bin/spot-gc <<'EOF'
 #!/bin/bash
 log() { logger -t spot-gc "$*"; }
+# due: the harness exited (or the finish that claimed its exit died), or the
+# session has been stopped for 7 days. A terminal finishing it now wins.
+due() {
+  [ -e "$spotdir/$name.finishing" ] && [ -z "$(find "$spotdir/$name.finishing" -mmin +10)" ] && return 1
+  [ -e "$spotdir/$name.exit" ] || [ -e "$spotdir/$name.finishing" ] ||
+    [ -n "$(find "$spotdir/$name.stopped" -mtime +7 2>/dev/null)" ]
+}
 for state in /data/work/*/.spot/*.json; do
   [ -e "$state" ] || continue
   spotdir=$(dirname "$state"); repodir=$(dirname "$spotdir"); repo=$(basename "$repodir")
   name=$(basename "$state" .json); w="$repodir/$name"; m="/data/git/$repo.git"
   t=$(printf %s "$repo-$name" | tr -c 'A-Za-z0-9_-' _)
-  tmux has-session -t "=$t" 2>/dev/null && continue
-  if [ ! -e "$spotdir/$name.exit" ] && [ -z "$(find "$state" -mtime +7)" ]; then continue; fi
+  if tmux has-session -t "=$t" 2>/dev/null; then rm -f "$spotdir/$name.stopped"; continue; fi
+  [ -e "$spotdir/$name.stopped" ] || touch "$spotdir/$name.stopped"
+  due || continue
   base=$(jq -r .base "$state") || continue
   # Keep anything that holds work: commits on the branch or in the worktree,
   # or changes; a failing git command counts as work.
@@ -291,7 +346,7 @@ for state in /data/work/*/.spot/*.json; do
   [ -z "$keep" ] || continue
   # The session may have been resumed during the checks.
   tmux has-session -t "=$t" 2>/dev/null && continue
-  if [ ! -e "$spotdir/$name.exit" ] && [ -z "$(find "$state" -mtime +7)" ]; then continue; fi
+  due || continue
   if [ -d "$w" ]; then
     st=$(git -C "$w" status --porcelain --untracked-files=all) && [ -z "$st" ] || continue
     n=$(git -C "$w" rev-list --count "$base..HEAD") && [ "$n" = 0 ] || continue
@@ -300,7 +355,7 @@ for state in /data/work/*/.spot/*.json; do
   for br in "spot/$name" "spot/$name-head"; do
     if git -C "$m" rev-parse -q --verify "refs/heads/$br" >/dev/null; then git -C "$m" branch -q -D "$br" || continue 2; fi
   done
-  rm -f "$state" "$spotdir/$name.exit"
+  rm -f "$state" "$spotdir/$name".{exit,finishing,stopped}
   log "removed empty session $repo/$name"
 done
 # Only spot run's own slots, and only while no run holds the slot's lock.

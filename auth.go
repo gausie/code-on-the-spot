@@ -7,10 +7,9 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -37,16 +36,36 @@ type keyTokenSource struct {
 type cachedToken struct {
 	AccessToken string    `json:"access_token"`
 	Expiry      time.Time `json:"token_expiry"`
+	KeyID       string    `json:"key_id"`
 }
+
+// keyIDFile names the id of the key spot auth stored last. A cached token
+// counts only if it was minted from that key, so a token minted from the
+// old key during a rotation is never used after it.
+func keyIDFile(cache string) string { return strings.TrimSuffix(cache, ".json") + ".key-id" }
 
 func (k keyTokenSource) Token() (*oauth2.Token, error) {
 	var tok cachedToken
-	if data, err := os.ReadFile(k.cache); err == nil && json.Unmarshal(data, &tok) == nil && time.Until(tok.Expiry) > k.minLife {
+	keyID, _ := os.ReadFile(keyIDFile(k.cache))
+	if data, err := os.ReadFile(k.cache); err == nil && json.Unmarshal(data, &tok) == nil &&
+		tok.KeyID != "" && tok.KeyID == string(keyID) && time.Until(tok.Expiry) > k.minLife {
 		return &oauth2.Token{AccessToken: tok.AccessToken, Expiry: tok.Expiry}, nil
 	}
 	key, err := loadKey(k.project)
 	if err != nil {
 		return nil, err
+	}
+	var id struct {
+		KeyID string `json:"private_key_id"`
+	}
+	if err := json.Unmarshal(key, &id); err != nil {
+		return nil, fmt.Errorf("service account key in the Keychain: %w", err)
+	}
+	// A key stored before the id file existed; spot auth replaces it later.
+	if len(keyID) == 0 {
+		if err := writePrivate(keyIDFile(k.cache), []byte(id.KeyID)); err != nil {
+			return nil, err
+		}
 	}
 	creds, err := google.CredentialsFromJSONWithType(k.ctx, key, google.ServiceAccount, cloudPlatformScope)
 	if err != nil {
@@ -57,7 +76,7 @@ func (k keyTokenSource) Token() (*oauth2.Token, error) {
 		return nil, err
 	}
 	// The cache only saves time; a token that cannot be cached still works.
-	if data, err := json.Marshal(cachedToken{AccessToken: t.AccessToken, Expiry: t.Expiry}); err == nil {
+	if data, err := json.Marshal(cachedToken{AccessToken: t.AccessToken, Expiry: t.Expiry, KeyID: id.KeyID}); err == nil {
 		if err := writePrivate(k.cache, data); err != nil {
 			fmt.Fprintln(os.Stderr, "spot: cache the access token:", err)
 		}
@@ -101,6 +120,7 @@ func storeKey(ctx context.Context, cfg Config, dir string, r io.Reader) error {
 	var id struct {
 		ProjectID   string `json:"project_id"`
 		ClientEmail string `json:"client_email"`
+		KeyID       string `json:"private_key_id"`
 	}
 	if err := json.Unmarshal(key, &id); err != nil {
 		return fmt.Errorf("not a service account key: %w", err)
@@ -134,55 +154,37 @@ func storeKey(ctx context.Context, cfg Config, dir string, r io.Reader) error {
 	if err := saveKey(cfg.Project, key); err != nil {
 		return fmt.Errorf("store the key in the Keychain: %w", err)
 	}
-	// A token from the previous key must not outlive it.
-	if err := os.Remove(tokenCache(dir, cfg.Project)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	// Tokens from the previous key are no longer used.
+	if err := writePrivate(keyIDFile(tokenCache(dir, cfg.Project)), []byte(id.KeyID)); err != nil {
 		return err
 	}
 	fmt.Printf("stored the key of %s in the login Keychain\n", id.ClientEmail)
 	return nil
 }
 
-// tunnel is the SSH ProxyCommand: it runs gcloud's IAP tunnel to the
-// instance with a fresh access token of the service account. gcloud gets
-// its own empty configuration, so neither a login nor an impersonation
-// setting of the user's gcloud applies, and the token in a mode 600 file of
-// its own, which is removed with the next tunnel after an hour.
-//
-// gcloud never refreshes a token from a file, and IAP needs it again only
-// when the tunnel reconnects after a network drop. A tunnel therefore gets
-// a token with at least 50 minutes left; an attach whose tunnel fails later
-// reconnects with a new one.
+// tunnel is the SSH ProxyCommand: it carries stdin and stdout through an
+// IAP TCP tunnel to the instance's port, as the service account. Every
+// connect and reconnect takes a fresh token, so a tunnel survives network
+// drops for as long as it runs.
 func tunnel(ctx context.Context, dir, project, zone, name, port string) error {
-	tok, err := keyTokenSource{ctx: ctx, project: project, cache: tokenCache(dir, project), minLife: 50 * time.Minute}.Token()
+	p, err := strconv.Atoi(port)
 	if err != nil {
+		return fmt.Errorf("port %q: %w", port, err)
+	}
+	// Not the reusing source: each reconnect reads the cache, which honors a
+	// key rotation since the tunnel started.
+	ts := keyTokenSource{ctx: ctx, project: project, cache: tokenCache(dir, project), minLife: 5 * time.Minute}
+	// SSH ends its ProxyCommand with a signal when it is done.
+	if err := iapTunnel(ctx, ts, project, zone, name, p, stdio{}); !errors.Is(err, context.Canceled) {
 		return err
 	}
-	tokens := filepath.Join(dir, "tunnel-tokens")
-	if err := os.MkdirAll(tokens, 0o700); err != nil {
-		return err
-	}
-	if old, err := os.ReadDir(tokens); err == nil {
-		for _, e := range old {
-			if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > 70*time.Minute {
-				_ = os.Remove(filepath.Join(tokens, e.Name()))
-			}
-		}
-	}
-	path := filepath.Join(tokens, fmt.Sprint(os.Getpid()))
-	if err := writePrivate(path, []byte(tok.AccessToken)); err != nil {
-		return err
-	}
-	gcloud, err := exec.LookPath("gcloud")
-	if err != nil {
-		return err
-	}
-	env := []string{"CLOUDSDK_CONFIG=" + filepath.Join(dir, "gcloud"), "CLOUDSDK_CORE_DISABLE_PROMPTS=1"}
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "CLOUDSDK_") || strings.HasPrefix(kv, "CLOUDSDK_PYTHON") {
-			env = append(env, kv)
-		}
-	}
-	return syscall.Exec(gcloud, []string{"gcloud", "compute", "start-iap-tunnel", name, port,
-		"--listen-on-stdin", "--project=" + project, "--zone=" + zone, "--verbosity=error",
-		"--access-token-file=" + path}, env)
+	return nil
 }
+
+// stdio is the ProxyCommand's connection: SSH writes to its stdin and reads
+// its stdout.
+type stdio struct{}
+
+func (stdio) Read(b []byte) (int, error)  { return os.Stdin.Read(b) }
+func (stdio) Write(b []byte) (int, error) { return os.Stdout.Write(b) }
+func (stdio) Close() error                { return errors.Join(os.Stdin.Close(), os.Stdout.Close()) }

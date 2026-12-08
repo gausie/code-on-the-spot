@@ -19,6 +19,11 @@ import (
 
 const flagKey = "spot-budget-exceeded"
 
+// periodKey holds the newest budget period a notification arrived for. It
+// only moves forward, so a late notification from an earlier period is
+// ignored even after the flag was cleared.
+const periodKey = "spot-budget-period"
+
 func init() {
 	functions.HTTP("Guard", serve)
 }
@@ -45,31 +50,37 @@ func (n notification) valid() bool {
 }
 
 type action struct {
-	stop    bool
-	setFlag *string // nil: leave the flag; "": remove it
+	stop      bool
+	setFlag   *string // nil: leave the flag; "": remove it
+	setPeriod *string // nil: leave the newest period
 }
 
-// decide maps a notification and the current flag value to what to do.
-func decide(n notification, flag string) action {
-	// The flag holds the period it was set for, in UTC. A late notification
-	// from an older period changes nothing.
+// decide maps a notification, the current flag value and the newest
+// period seen to what to do. Both hold periods in UTC.
+func decide(n notification, flag, newest string) action {
 	period, _ := time.Parse(time.RFC3339, n.CostIntervalStart)
 	flagged, flagErr := time.Parse(time.RFC3339, flag)
 	hasFlag := flag != "" && flagErr == nil
-	if hasFlag && period.Before(flagged) {
+	seen, seenErr := time.Parse(time.RFC3339, newest)
+	// A late notification from an older period changes nothing.
+	if hasFlag && period.Before(flagged) || seenErr == nil && period.Before(seen) {
 		return action{}
 	}
+	var a action
+	if seenErr != nil || period.After(seen) {
+		a.setPeriod = new(period.UTC().Format(time.RFC3339))
+	}
 	if *n.CostAmount >= n.BudgetAmount {
-		a := action{stop: true}
+		a.stop = true
 		if !hasFlag || !period.Equal(flagged) {
 			a.setFlag = new(period.UTC().Format(time.RFC3339))
 		}
 		return a
 	}
 	if flag != "" && (!hasFlag || !period.Equal(flagged)) {
-		return action{setFlag: new("")}
+		a.setFlag = new("")
 	}
-	return action{}
+	return a
 }
 
 // serve answers a Pub/Sub push; a non-2xx status makes Pub/Sub retry.
@@ -106,13 +117,17 @@ func guard(ctx context.Context, r *http.Request) error {
 	if md == nil {
 		md = &compute.Metadata{}
 	}
-	var flag string
+	var flag, newest string
 	for _, it := range md.Items {
-		if it.Key == flagKey && it.Value != nil {
+		switch {
+		case it.Value == nil:
+		case it.Key == flagKey:
 			flag = *it.Value
+		case it.Key == periodKey:
+			newest = *it.Value
 		}
 	}
-	act := decide(n, flag)
+	act := decide(n, flag, newest)
 	log.Printf("cost %.2f of budget %.2f since %s, flag %q: stop=%v", *n.CostAmount, n.BudgetAmount, n.CostIntervalStart, flag, act.stop)
 	// Stopping comes first: it is what protects the budget.
 	if act.stop {
@@ -120,15 +135,18 @@ func guard(ctx context.Context, r *http.Request) error {
 			return err
 		}
 	}
-	if act.setFlag != nil {
+	if act.setFlag != nil || act.setPeriod != nil {
+		set := map[string]*string{flagKey: act.setFlag, periodKey: act.setPeriod}
 		var items []*compute.MetadataItems
 		for _, it := range md.Items {
-			if it.Key != flagKey {
+			if v, ok := set[it.Key]; !ok || v == nil {
 				items = append(items, it)
 			}
 		}
-		if *act.setFlag != "" {
-			items = append(items, &compute.MetadataItems{Key: flagKey, Value: act.setFlag})
+		for _, k := range []string{flagKey, periodKey} {
+			if v := set[k]; v != nil && *v != "" {
+				items = append(items, &compute.MetadataItems{Key: k, Value: v})
+			}
 		}
 		op, err := svc.Projects.SetCommonInstanceMetadata(project, &compute.Metadata{Fingerprint: md.Fingerprint, Items: items}).Context(ctx).Do()
 		for err == nil && op.Status != "DONE" {
@@ -137,7 +155,7 @@ func guard(ctx context.Context, r *http.Request) error {
 		if err = opErr(op, err); err != nil {
 			return fmt.Errorf("set flag: %w", err)
 		}
-		log.Printf("flag set to %q", *act.setFlag)
+		log.Printf("flag %v, newest period %v", deref(act.setFlag), deref(act.setPeriod))
 	}
 	return nil
 }
@@ -182,4 +200,12 @@ func lastSegment(url string) string {
 		}
 	}
 	return url
+}
+
+// deref shows an optional metadata update in the log.
+func deref(v *string) string {
+	if v == nil {
+		return "unchanged"
+	}
+	return fmt.Sprintf("%q", *v)
 }
