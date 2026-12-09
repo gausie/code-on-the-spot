@@ -1,6 +1,6 @@
 # code on the spot
 
-`spot` runs coding agents (Claude Code, Codex, Antigravity) and your builds on one GCP Spot VM instead of your Mac.
+`spot` runs coding agents (Claude Code, Codex, Antigravity, OpenCode) and your builds on one GCP Spot VM instead of your Mac.
 Compilation, tests, Docker and the Go build cache stay off the laptop,
 the agents keep working while the Mac sleeps or is offline,
 and the VM stops itself when nothing is happening.
@@ -118,7 +118,7 @@ With [cua-driver](https://github.com/trycua/cua) running on the Mac, the agents 
 Claude Code, Codex, agy and opencode on the VM have a `cua-driver` MCP server that talks to the Mac's daemon through the attached terminal's SSH connection.
 spot installs the Mac's cua-driver version on the VM, because the proxy refuses a daemon of another version.
 An agent can open the forwarded pages in a separate, driver-owned Chrome profile (`browser_prepare` with `allow_launch: true`) without any grant.
-spot's guidance on the VM (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`) tells the agents to use that profile
+spot's guidance on the VM (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`) tells the agents to use that profile
 and to use your own profile only when a task needs your signed-in sessions.
 To let agents use your own signed-in Chrome profile, run the daemon with `--grant existing-profile`;
 `contrib/dev.spot.cua-driver.plist` starts it that way at every login:
@@ -228,7 +228,7 @@ must allow keys for this project.
    (`gcloud iam service-accounts keys list` / `keys delete` with `--iam-account=spot-cli@$P.iam.gserviceaccount.com`).
 
 6. `spot up` creates the data disk and the VM.
-   The first boot installs Go, Node, Docker and the three harnesses (about 5 minutes).
+   The first boot installs Go, Node, Docker and the four harnesses (about 5 minutes).
 7. `spot login claude`, `spot login codex`, `spot login agy` and `spot login opencode` sign the harnesses in on the VM (once; the logins live on the boot disk).
 
 Changing the machine type of an existing VM: `spot down`, then
@@ -315,6 +315,8 @@ Nothing on the VM is reachable from the internet.
 - The budget guard accepts only authenticated pushes from its own service account.
   It acts on any well-formed message on its topic, so anyone who may publish there (project owners and editors,
   and the billing service) can stop the VM or clear the flag; keep the project to yourself.
+- Dropped files: only a paste that consists of nothing but existing paths is uploaded, to the session's upload directory on the VM.
+  Anything the harness can read there, it can send on, like the rest of the VM.
 - On the Mac, `~/.config/spot` is mode 700; the SSH key, the access token files and the config are mode 600.
 
 Accepted trade-offs:
@@ -329,3 +331,8 @@ Accepted trade-offs:
 - Toolchains and harnesses are installed from their latest releases on first boot, over HTTPS, without pinned digests.
 
 Open issues are listed in `KNOWN_ISSUES.md`.
+
+## Development
+
+`make check` runs formatting, `go vet`, shellcheck (`brew install shellcheck`) and the tests; CI runs it on Linux and macOS.
+`AGENTS.md` holds the instructions for coding agents working on this repository.
