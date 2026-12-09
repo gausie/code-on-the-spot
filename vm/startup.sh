@@ -384,6 +384,12 @@ chmod 755 /usr/local/bin/spot-term
 # harness sets one.
 cat > /etc/tmux.conf <<'EOF'
 set -g allow-passthrough on
+# Keys reach the harness as typed on the Mac: modified keys without a
+# classic encoding (Shift+Enter, Ctrl+Enter) go through as CSI u instead of
+# being dropped, and Escape is not held back half a second.
+set -s extended-keys always
+set -as terminal-features 'xterm*:extkeys'
+set -s escape-time 10
 set -g set-titles on
 set -g set-titles-string '#{?#{==:#{pane_title},#{host}},#S,#T}'
 set -g status-left-length 40
