@@ -45,6 +45,7 @@ and it runs only while you use it.
 ```
 spot claude|codex|agy|opencode [name] [-- args]  new session: worktree on the VM from HEAD, harness in tmux
 spot shell [name] [-- args]                      new session like the above, with a bash shell instead of a harness
+spot adopt [harness] [id] [name] [-- args]       move a Claude, Codex or opencode conversation and the working tree to a new session
 spot attach [name]                               reattach from any terminal; wakes the VM and resumes the conversation
 spot ls                                          sessions of the current repository: running, stopped or exited
 spot rm <name>                                   discard a session's worktree and branch on the VM
@@ -90,7 +91,7 @@ It reads `/data/work/<repo>/.spot/history.jsonl`, where spot records each starte
 
 When the harness exits, spot moves `spot/<name>` to the worktree's `HEAD`, fetches it into the local branch `spot/<name>`,
 and removes the worktree unless it holds uncommitted changes.
-Claude and opencode resume by the session ID spot chose at launch, Codex and agy by the most recent conversation in the worktree.
+Claude and opencode resume by the session ID spot chose at launch, Codex and agy by the most recent conversation in the worktree (an adopted Codex conversation by its ID).
 `spot shell` runs a login bash in the session instead of a harness.
 `exit` ends it like a harness exit, and a resumed session starts a new shell.
 
@@ -108,6 +109,30 @@ Claude and opencode resume by the session ID spot chose at launch, Codex and agy
 
 The exit marker is written only when the harness exits with a status below 128.
 A harness killed by a signal (VM shutdown, preemption) leaves none, so its session is resumed rather than finished.
+
+### Moving a conversation to the VM
+
+`spot adopt` continues a conversation from the Mac in a new session: Claude Code, Codex or opencode.
+Without an ID it takes the most recently used conversation started in the current directory or the checkout's top level,
+of the harness named or of any of them.
+It waits until no harness on the Mac has the conversation open, so quit it first:
+Claude Code lists its running conversations in `~/.claude/sessions/`, Codex keeps its rollout file open,
+and for opencode spot looks for an `opencode` process working in the checkout.
+The worktree starts at the local `HEAD` like `spot claude`, then gets the working tree's uncommitted and untracked files
+(from the same snapshot as `spot run`): changes arrive unstaged, new files untracked.
+The conversation moves to where the harness on the VM finds it, with the checkout's Mac paths rewritten to the worktree's:
+
+- Claude Code: the transcript, with its subagent transcripts and saved tool output, goes to the VM's `~/.claude/projects/` folder for the worktree;
+  paths to the transcript's folder are rewritten too.
+- Codex: the rollout goes to the same place under the VM's `~/.codex/sessions/`; Codex rebuilds its indexes from it.
+- opencode: `opencode session export` on the Mac, `opencode session import` on the VM.
+
+The harness then resumes the conversation by its ID, also when the session is resumed later.
+agy conversations cannot move: agy keeps the Mac's directory inside protobuf blobs in its conversation database,
+so a moved conversation would keep working in a directory the VM does not have.
+The local conversation and working tree stay as they were; resuming the conversation on the Mac as well forks it.
+What lives only on the Mac does not move, such as Claude's file checkpoints for `/rewind`, background tasks, local MCP servers and memory.
+None of these storage layouts is a documented interface, so a harness update can break `spot adopt` for it.
 
 ### Dedicated VM
 

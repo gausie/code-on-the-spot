@@ -34,8 +34,9 @@ var harnesses = []string{"claude", "codex", "agy", "opencode", "shell"}
 var (
 	unsafeName = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 	validName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
-	// Claude's session IDs are UUIDs, opencode's start with ses_.
-	validID  = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[0-9a-f]{26})$`)
+	// Claude's and Codex's conversation IDs are UUIDs, opencode's start with
+	// ses_ (hex when spot chooses it, mixed case when opencode does).
+	validID  = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[0-9A-Za-z]{26})$`)
 	validSHA = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 )
 
@@ -58,8 +59,9 @@ func (r repo) statePath(name string) string {
 }
 
 // command is the shell command starting the harness. A resumed session
-// continues its conversation: Claude by the ID spot chose at launch,
-// Codex and agy by the most recent conversation in the worktree.
+// continues its conversation: Claude and opencode by the ID spot chose at
+// launch, an adopted conversation by its ID, Codex and agy otherwise by the
+// most recent conversation in the worktree.
 // yoloMode holds each harness's flags for running without permission
 // prompts (the VM is the sandbox) and the flags with which a user picks
 // another mode instead.
@@ -115,6 +117,11 @@ func (s session) command(resume bool) string {
 		}
 		return fmt.Sprintf("claude --resume %[1]s%[2]s; rc=$?; if [ $rc -gt 0 ] && [ $rc -lt 128 ]; then claude --session-id %[1]s%[2]s; rc=$?; fi; (exit $rc)", s.ID, joined)
 	case "codex":
+		// An adopted conversation has its ID; spot cannot choose one for a
+		// new Codex conversation.
+		if s.ID != "" {
+			return shellJoin(append([]string{"codex", "resume", s.ID}, args...))
+		}
 		return shellJoin(append([]string{"codex", "resume", "--last"}, args...))
 	default:
 		return shellJoin(append([]string{"agy", "--continue"}, args...))
@@ -167,6 +174,20 @@ func (a *App) startSession(ctx context.Context, harness, name string, args []str
 		a.say("reusing session %s", name)
 		return a.attachLoop(ctx, r, name)
 	}
+	s := session{Harness: harness, Args: args}
+	switch harness {
+	case "claude":
+		s.ID = newUUID()
+	case "opencode":
+		s.ID = "ses_" + strings.ReplaceAll(newUUID(), "-", "")[:26]
+	}
+	return a.createSession(ctx, r, name, s, nil)
+}
+
+// createSession creates the session's worktree on the VM from the local
+// HEAD, starts the harness and attaches. An adoption also brings the working
+// tree's changes and the conversation, which the harness resumes.
+func (a *App) createSession(ctx context.Context, r repo, name string, s session, ad *adoption) error {
 	if a.dedicated {
 		if err := a.checkDedicatedFree(); err != nil {
 			return err
@@ -191,18 +212,16 @@ fi`, shellQuote("/data/work/"+r.name+"/.spot"), shellQuote(r.statePath(name)), c
 	if err != nil {
 		return err
 	}
+	s.Base = base
 	branch := "spot/" + name
 	// Without a state file a branch of that name is left from a start that
 	// failed, so it is replaced.
-	if err := a.gitToVM(r.root, "push", "-q", "--no-verify", a.mirrorURL(r), "+HEAD:refs/heads/"+branch); err != nil {
-		return fmt.Errorf("push HEAD to the VM: %w", err)
+	refspecs := []string{"+HEAD:refs/heads/" + branch}
+	if ad != nil {
+		refspecs = append(refspecs, "+"+ad.snapshot+":"+adoptRef(name))
 	}
-	s := session{Harness: harness, Base: base, Args: args}
-	switch harness {
-	case "claude":
-		s.ID = newUUID()
-	case "opencode":
-		s.ID = "ses_" + strings.ReplaceAll(newUUID(), "-", "")[:26]
+	if err := a.gitToVM(r.root, append([]string{"push", "-q", "--no-verify", a.mirrorURL(r)}, refspecs...)...); err != nil {
+		return fmt.Errorf("push HEAD to the VM: %w", err)
 	}
 	state, err := json.Marshal(s)
 	if err != nil {
@@ -216,14 +235,22 @@ mkdir -p %[1]s
 if [ -d %[3]s ]; then git -C %[2]s worktree remove --force %[3]s; fi
 git -C %[2]s worktree add -q %[3]s %[4]s`,
 		shellQuote("/data/work/"+r.name+"/.spot"), shellQuote(r.mirror()), shellQuote(w), shellQuote(branch))
+	if ad != nil {
+		script += "\n" + restoreSnapshot(r.mirror(), w, adoptRef(name))
+	}
 	if _, err := a.remote(script); err != nil {
 		return fmt.Errorf("create worktree on the VM: %w", err)
 	}
 	if _, err := a.copyIncludes(r, "tar -x -C "+shellQuote(w)); err != nil {
 		return err
 	}
+	if ad != nil {
+		if err := conversationStores[s.Harness].upload(a, r, name, ad.conv); err != nil {
+			return err
+		}
+	}
 	started, err := json.Marshal(map[string]string{"event": "start", "time": time.Now().UTC().Format(time.RFC3339), "session": name,
-		"harness": harness, "id": s.ID, "branch": branch, "worktree": w, "vm": a.cfg.Name})
+		"harness": s.Harness, "id": s.ID, "branch": branch, "worktree": w, "vm": a.cfg.Name})
 	if err != nil {
 		return err
 	}
@@ -234,10 +261,10 @@ git -C %[2]s worktree add -q %[3]s %[4]s`,
 	if a.dedicated {
 		a.markDedicated(r, name, true)
 	}
-	if err := a.launch(r, name, s, false); err != nil {
+	if err := a.launch(r, name, s, ad != nil); err != nil {
 		return err
 	}
-	a.say("session %s: %s in %s on branch %s", name, harness, w, branch)
+	a.say("session %s: %s in %s on branch %s", name, s.Harness, w, branch)
 	return a.attachLoop(ctx, r, name)
 }
 
