@@ -20,6 +20,7 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
 
   spot claude|codex|agy|opencode [name] [-- args]  new session: worktree on the VM from HEAD, harness in tmux
   spot shell [name] [-- args]                      new session like the above, with a bash shell instead of a harness
+  spot adopt [harness] [id] [name] [-- args]       move a Claude, Codex or opencode conversation and the working tree to a new session
   spot attach [name]                               reattach from any terminal; wakes the VM and resumes the conversation
   spot ls                                          sessions of the current repository: running, stopped or exited
   spot rm <name>                                   discard a session's worktree and branch on the VM
@@ -148,6 +149,24 @@ func run(ctx context.Context, args []string) (int, error) {
 			}
 		}
 		return 0, a.startSession(ctx, cmd, name, rest)
+	case cmd == "adopt":
+		var harness, id, name string
+		if len(rest) > 0 && slices.Contains(harnesses, rest[0]) {
+			harness, rest = rest[0], rest[1:]
+		}
+		if len(rest) > 0 && validID.MatchString(rest[0]) {
+			id, rest = rest[0], rest[1:]
+		}
+		if len(rest) > 0 && rest[0] != "--" {
+			name, rest = rest[0], rest[1:]
+			if err := checkName(name); err != nil {
+				return 2, err
+			}
+		}
+		if len(rest) > 0 && rest[0] == "--" {
+			rest = rest[1:]
+		}
+		return 0, a.adopt(ctx, harness, id, name, rest)
 	case cmd == "attach" && len(rest) <= 1:
 		r, err := currentRepo()
 		if err != nil {

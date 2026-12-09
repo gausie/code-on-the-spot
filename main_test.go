@@ -27,6 +27,8 @@ func TestSessionCommand(t *testing.T) {
 	codex := session{Harness: "codex", Args: []string{"-m", "o3"}}
 	assert.Equal(t, `codex --dangerously-bypass-approvals-and-sandbox -m o3`, codex.command(false))
 	assert.Equal(t, `codex resume --last --dangerously-bypass-approvals-and-sandbox -m o3`, codex.command(true))
+	adopted := session{Harness: "codex", ID: "01a00000-0000-7000-8000-000000000001"}
+	assert.Equal(t, `codex resume 01a00000-0000-7000-8000-000000000001 --dangerously-bypass-approvals-and-sandbox`, adopted.command(true))
 
 	agy := session{Harness: "agy", Args: []string{"--model", "carbon"}}
 	assert.Equal(t, `agy --dangerously-skip-permissions --model carbon`, agy.command(false))

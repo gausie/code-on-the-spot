@@ -45,6 +45,8 @@ Start from the Mac's log, then look at the VM the session runs on.
 
 - `main.go`: commands and help text.
 - `session.go`: agent sessions (start, attach loop, resume, finish, removal) and the harness command lines.
+- `adopt.go`, `conversations.go`: `spot adopt`, which moves a conversation and the working tree from the Mac into a new session;
+  `conversations.go` knows where each harness keeps its conversations.
 - `drop.go`: the attach's terminal input, which uploads files dropped onto the terminal.
 - `outbox.go`: downloads what `spot-send` on the VM puts in the session's outbox.
 - `forward.go`: per-attach SSH master, port forwarding, `spot open`, the cua-driver socket.
