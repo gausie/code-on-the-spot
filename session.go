@@ -295,7 +295,8 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 			}
 		} else {
 			failures = 0
-			attach := a.ssh([]string{"-t", "-o", "ControlPath=" + fwd.ctl}, "tmux attach -t "+tmux)
+			// Quiet: a lost connection is reported below, on a clean screen.
+			attach := a.ssh([]string{"-t", "-o", "ControlPath=" + fwd.ctl, "-o", "LogLevel=QUIET"}, "tmux attach -t "+tmux)
 			attach.Stdin, attach.Stdout, attach.Stderr = os.Stdin, os.Stdout, os.Stderr
 			fwdCtx, stopForwarding := context.WithCancel(ctx)
 			go a.autoForward(fwdCtx, fwd.ctl, tmux)
@@ -309,6 +310,10 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 			stopForwarding()
 			if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 255 {
 				lost = true
+				// tmux never got to restore the terminal: leave its screen
+				// and modes, so the message below is not drawn over a
+				// stale harness screen.
+				fmt.Print(resetTerminal)
 			}
 			fwd.stop()
 		}
@@ -391,8 +396,12 @@ else echo gone; fi`,
 // when the VM still runs (the connection dropped), after the network is
 // back, or when the VM was preempted. A VM stopped by the idle watchdog
 // waits for Enter. startOK tells whether the caller may start the VM.
+// resetTerminal leaves the alternate screen, turns off mouse reporting,
+// bracketed paste and focus events, shows the cursor and clears the screen.
+const resetTerminal = "\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1004l\x1b[?25h\x1b[2J\x1b[H"
+
 func (a *App) waitForReconnect(ctx context.Context, since time.Time, name string) (startOK bool, err error) {
-	a.say("connection to %s lost; reconnecting (Ctrl-C to quit)", name)
+	a.say("disconnected from session %s; it keeps running on the VM. Reconnecting by itself (Ctrl-C to quit)", name)
 	for ctx.Err() == nil {
 		inst, err := a.instance(ctx)
 		switch {

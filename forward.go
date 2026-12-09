@@ -29,13 +29,13 @@ var loopbackReachable = []string{"127.0.0.1", "0.0.0.0", "*", "[::]", "[::1]"}
 
 // listeningPorts returns the TCP ports in [1024, maxAutoPort] listening on
 // the VM's loopback or on every interface.
-func (a *App) listeningPorts() ([]int, error) {
-	out, err := a.remote("ss -Hltn")
+func (a *App) listeningPorts(ctl string) ([]int, error) {
+	out, err := a.attached(ctl, "ss -Hltn").Output()
 	if err != nil {
 		return nil, err
 	}
 	var ports []int
-	for line := range strings.SplitSeq(out, "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 4 {
 			continue
@@ -72,6 +72,13 @@ func (a *App) forward(ctl, op string, port int) error {
 	return nil
 }
 
+// attached runs a command over the attach's own SSH master at ctl, never
+// over a connection of its own. It ends with the attach, and its errors
+// stay off the terminal, which shows the harness.
+func (a *App) attached(ctl, remote string) *exec.Cmd {
+	return a.ssh([]string{"-o", "ControlPath=" + ctl, "-o", "ControlMaster=no", "-o", "LogLevel=QUIET"}, remote)
+}
+
 // autoForward forwards every port that listens on the VM for two polls in
 // a row, until ctx ends, and tells the attached terminal through tmux. A
 // port taken on the Mac is retried; a forward whose VM listener went away
@@ -81,7 +88,7 @@ func (a *App) autoForward(ctx context.Context, ctl, tmuxTarget string) {
 	reported := map[int]bool{}
 	var seen []int
 	tell := func(msg string) {
-		_ = a.ssh(nil, "tmux display-message -d 5000 -t "+tmuxTarget+" "+shellQuote(msg)).Run()
+		_ = a.attached(ctl, "tmux display-message -d 5000 -t "+tmuxTarget+" "+shellQuote(msg)).Run()
 	}
 	for {
 		select {
@@ -89,7 +96,7 @@ func (a *App) autoForward(ctx context.Context, ctl, tmuxTarget string) {
 			return
 		case <-time.After(3 * time.Second):
 		}
-		ports, err := a.listeningPorts()
+		ports, err := a.listeningPorts(ctl)
 		if err != nil {
 			continue
 		}

@@ -301,7 +301,14 @@ if __name__ == "__main__":
     main()
 EOF
 chmod 755 /usr/local/bin/spot-term
-printf 'set -g allow-passthrough on\n' > /etc/tmux.conf
+# The status line shows the whole session name, and the pane title only
+# when a harness set one (it defaults to the host name).
+cat > /etc/tmux.conf <<'EOF'
+set -g allow-passthrough on
+set -g status-left-length 40
+set -g status-right-length 60
+set -g status-right '#{?#{==:#{pane_title},#{host}},,"#{=40:pane_title}" }%H:%M'
+EOF
 
 cat > /usr/local/bin/spot-exec <<'EOF'
 #!/bin/bash
