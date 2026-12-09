@@ -29,7 +29,8 @@ Start from the Mac's log, then look at the VM the session runs on.
 - `spot status` shows the VM, disk, running jobs and tmux sessions.
   `spot ssh tmux ls` lists the sessions; tmux session names are `<repo>-<session>`.
 - On the VM, per repository in `/data/work/<repo>/.spot/`: `<session>.json` (state), `history.jsonl` (starts and removals),
-  `.exit`, `.finishing` and `.stopped` markers, and `uploads/`.
+  `.exit`, `.finishing` and `.stopped` markers, `uploads/` and `outbox/`.
+  `msg="outbox download"` in the Mac's log records each file that arrived.
   `spot-info <repo>` prints the sessions with their conversation IDs and transcripts.
 - `/run/spot/agents/<pane>` holds each harness's reported state (`working` or `idle`), which the idle watchdog reads.
 - VM logs: `/data/spot-idle.log` (idle decisions and stops, disk cleanup), `journalctl -t spot-gc` (session cleanup),
@@ -45,6 +46,7 @@ Start from the Mac's log, then look at the VM the session runs on.
 - `main.go`: commands and help text.
 - `session.go`: agent sessions (start, attach loop, resume, finish, removal) and the harness command lines.
 - `drop.go`: the attach's terminal input, which uploads files dropped onto the terminal.
+- `outbox.go`: downloads what `spot-send` on the VM puts in the session's outbox.
 - `forward.go`: per-attach SSH master, port forwarding, `spot open`, the cua-driver socket.
 - `run.go`, `git.go`: `spot run` snapshots and the VM's git mirrors.
 - `vm.go`, `gcp.go`: creating, starting and stopping the VM, SSH config, network and firewall checks.
