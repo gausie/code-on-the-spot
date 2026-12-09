@@ -138,12 +138,15 @@ func TestCwdUnder(t *testing.T) {
 // TestRestoreSnapshot runs the VM's restore script against a mirror: the
 // worktree at HEAD gets the snapshot's changes, unstaged, and the ref goes.
 func TestRestoreSnapshot(t *testing.T) {
+	// snapshot runs git commit-tree, which needs an identity; CI has none.
+	for _, kv := range [][2]string{{"GIT_AUTHOR_NAME", "t"}, {"GIT_AUTHOR_EMAIL", "t@t"}, {"GIT_COMMITTER_NAME", "t"}, {"GIT_COMMITTER_EMAIL", "t@t"}} {
+		t.Setenv(kv[0], kv[1])
+	}
 	dir := t.TempDir()
 	local, mirror, work := filepath.Join(dir, "local"), filepath.Join(dir, "mirror.git"), filepath.Join(dir, "work")
 	run := func(cwd string, args ...string) string {
 		cmd := exec.Command(args[0], args[1:]...)
 		cmd.Dir = cwd
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
 		out, err := cmd.CombinedOutput()
 		require.NoError(t, err, string(out))
 		return string(out)
