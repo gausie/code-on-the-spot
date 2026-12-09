@@ -43,18 +43,18 @@ and it runs only while you use it.
 ## Commands
 
 ```
-spot claude|codex|agy [name] [-- args]  new session: worktree on the VM from HEAD, harness in tmux
-spot shell [name] [-- args]             new session like the above, with a bash shell instead of a harness
-spot attach [name]                      reattach from any terminal; wakes the VM and resumes the conversation
-spot ls                                 sessions of the current repository: running, stopped or exited
-spot rm <name>                          discard a session's worktree and branch on the VM
-spot run [--] <cmd...>                  run a command on the VM against the current working tree
-spot open <vm-port> [local-port]        forward a VM port to the Mac and open it in the browser
-spot up | status                        start or inspect the VM
-spot down | restart [--force]           stop, or stop and start, the VM; refuses while a terminal is attached
-spot ssh [cmd]                          shell on the VM
-spot login claude|codex|agy             sign a harness in on the VM (once)
-spot auth < key.json                    store the service account key in the login Keychain
+spot claude|codex|agy|opencode [name] [-- args]  new session: worktree on the VM from HEAD, harness in tmux
+spot shell [name] [-- args]                      new session like the above, with a bash shell instead of a harness
+spot attach [name]                               reattach from any terminal; wakes the VM and resumes the conversation
+spot ls                                          sessions of the current repository: running, stopped or exited
+spot rm <name>                                   discard a session's worktree and branch on the VM
+spot run [--] <cmd...>                           run a command on the VM against the current working tree
+spot open <vm-port> [local-port]                 forward a VM port to the Mac and open it in the browser
+spot up | status                                 start or inspect the VM
+spot down | restart [--force]                    stop, or stop and start, the VM; refuses while a terminal is attached
+spot ssh [cmd]                                   shell on the VM
+spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
+spot auth < key.json                             store the service account key in the login Keychain
 ```
 
 ### Sessions
@@ -65,15 +65,22 @@ and attaches your terminal to the harness running in tmux.
 Session names are letters, digits, `-` and `_`; without one, spot uses the date and time.
 Detaching (`Ctrl-b d`) leaves the agent running.
 Harnesses start in yolo mode, without permission prompts: the VM is their sandbox.
-That is Claude with `--dangerously-skip-permissions`, Codex with `--dangerously-bypass-approvals-and-sandbox`, agy with `--dangerously-skip-permissions`.
+That is Claude with `--dangerously-skip-permissions`, Codex with `--dangerously-bypass-approvals-and-sandbox`,
+agy and opencode with `--dangerously-skip-permissions`.
 They can still reach what spot forwards to the VM: your GitHub token and, while attached, cua-driver on your Mac.
-A mode flag of your own after `--` (for example `--permission-mode auto`, `--approve-for-me` or `--mode auto`) replaces it.
+A mode flag of your own after `--` (for example `--permission-mode auto`, `--approve-for-me`, `--mode auto` or `--auto`) replaces it.
 Harness notifications reach your terminal as if the harness ran locally: `spot-term` on the VM passes their status reports
 (OSC 7501, which iTerm2 3.7 shows and notifies on) and OSC 9 notifications through tmux, which would otherwise drop them.
+Files and folders dropped onto an attached terminal reach the harness:
+a drop pastes their Mac paths, and spot uploads them over the attach's connection to `/data/work/<repo>/.spot/uploads/<name>/`
+and pastes their VM paths instead.
+This applies to a paste that consists only of existing absolute paths, inside bracketed paste, which every harness turns on.
+Uploads stay outside the worktree and are removed with the session.
+opencode runs with `--standalone`, a server of its own per session instead of its shared background service.
 
 When the harness exits, spot moves `spot/<name>` to the worktree's `HEAD`, fetches it into the local branch `spot/<name>`,
 and removes the worktree unless it holds uncommitted changes.
-Claude resumes by the session ID spot chose at launch, Codex and agy by the most recent conversation in the worktree.
+Claude and opencode resume by the session ID spot chose at launch, Codex and agy by the most recent conversation in the worktree.
 `spot shell` runs a login bash in the session instead of a harness.
 `exit` ends it like a harness exit, and a resumed session starts a new shell.
 
@@ -108,7 +115,7 @@ and tmux shows a line like `spot: VM port 3000 is at http://localhost:3000`.
 A Mac port that is already taken is reported and retried; `spot open <vm-port> <local-port>` forwards it elsewhere and opens the browser.
 
 With [cua-driver](https://github.com/trycua/cua) running on the Mac, the agents on the VM can use the Mac's desktop and Chrome like a local agent:
-Claude Code, Codex and agy on the VM have a `cua-driver` MCP server that talks to the Mac's daemon through the attached terminal's SSH connection.
+Claude Code, Codex, agy and opencode on the VM have a `cua-driver` MCP server that talks to the Mac's daemon through the attached terminal's SSH connection.
 spot installs the Mac's cua-driver version on the VM, because the proxy refuses a daemon of another version.
 An agent can open the forwarded pages in a separate, driver-owned Chrome profile (`browser_prepare` with `allow_launch: true`) without any grant.
 spot's guidance on the VM (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`) tells the agents to use that profile
@@ -222,7 +229,7 @@ must allow keys for this project.
 
 6. `spot up` creates the data disk and the VM.
    The first boot installs Go, Node, Docker and the three harnesses (about 5 minutes).
-7. `spot login claude`, `spot login codex` and `spot login agy` sign the harnesses in on the VM (once; the logins live on the boot disk).
+7. `spot login claude`, `spot login codex`, `spot login agy` and `spot login opencode` sign the harnesses in on the VM (once; the logins live on the boot disk).
 
 Changing the machine type of an existing VM: `spot down`, then
 `gcloud compute instances set-machine-type spot --machine-type=<type> --zone=<zone> --project=$P` with your own login,

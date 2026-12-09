@@ -82,6 +82,8 @@ EOF
   if [ -z "$missing" ]; then mkdir -p /var/lib/spot && echo "$version" > /var/lib/spot/installed
   else echo "install incomplete, missing:$missing"; fi
 fi
+# Outside the install above, so a VM installed before opencode gets it too.
+[ -x /opt/node/bin/opencode ] || PATH=/opt/node/bin:$PATH npm install -g --prefix /opt/node @opencode/cli || echo "opencode install failed"
 
 # Remote forwards of the Mac's cua-driver socket replace a stale socket file.
 # Connections whose Mac side vanished (sleep, network loss) are dropped
@@ -124,11 +126,14 @@ For browser work, open pages in a separate driver-owned Chrome profile:
 Use the user'"'"'s own signed-in Chrome profile (`strategy: {"kind": "existing_profile"}`) only when the task
 needs their logged-in sessions, and say why before attaching to it.
 Ports listening on this VM are forwarded to the Mac, so `http://localhost:<port>` works in that browser.'
-for g in ~/.claude/CLAUDE.md ~/.codex/AGENTS.md ~/.gemini/GEMINI.md; do
+for g in ~/.claude/CLAUDE.md ~/.codex/AGENTS.md ~/.gemini/GEMINI.md ~/.config/opencode/AGENTS.md; do
   mkdir -p "$(dirname "$g")"
   if [ ! -s "$g" ] || head -1 "$g" | grep -q '^<!-- spot: managed -->$'; then printf '%s\n' "$guide" > "$g"; fi
 done
 jq --arg c "$cua" '.mcpServers["cua-driver"] = {command: $c, args: ["mcp", "--socket", "/run/spot/cua-driver.sock"]}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+o=~/.config/opencode/opencode.json
+[ -s "$o" ] || echo '{}' > "$o"
+jq --arg c "$cua" '.mcp.servers["cua-driver"] = {type: "local", command: [$c, "mcp", "--socket", "/run/spot/cua-driver.sock"]}' "$o" > "$o.tmp" && mv "$o.tmp" "$o"
 EOF
 
 # Environment for login shells (tmux sessions) and spot-exec (spot run).
@@ -561,6 +566,7 @@ for state in /data/work/*/.spot/*.json; do
     if git -C "$m" rev-parse -q --verify "refs/heads/$br" >/dev/null; then git -C "$m" branch -q -D "$br" || continue 2; fi
   done
   rm -f "$state" "$spotdir/$name".{exit,finishing,stopped}
+  rm -rf "$spotdir/uploads/$name"
   log "removed empty session $repo/$name"
 done
 # Only spot run's own slots, and only while no run holds the slot's lock.

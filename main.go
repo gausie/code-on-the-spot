@@ -17,18 +17,18 @@ import (
 
 const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
 
-  spot claude|codex|agy [name] [-- args]  new session: worktree on the VM from HEAD, harness in tmux
-  spot shell [name] [-- args]             new session like the above, with a bash shell instead of a harness
-  spot attach [name]                      reattach from any terminal; wakes the VM and resumes the conversation
-  spot ls                                 sessions of the current repository: running, stopped or exited
-  spot rm <name>                          discard a session's worktree and branch on the VM
-  spot run [--] <cmd...>                  run a command on the VM against the current working tree
-  spot open <vm-port> [local-port]        forward a VM port to the Mac and open it in the browser
-  spot up | status                        start or inspect the VM
-  spot down | restart [--force]           stop, or stop and start, the VM; refuses while a terminal is attached
-  spot ssh [cmd]                          shell on the VM
-  spot login claude|codex|agy             sign a harness in on the VM (once)
-  spot auth < key.json                    store the service account key in the login Keychain
+  spot claude|codex|agy|opencode [name] [-- args]  new session: worktree on the VM from HEAD, harness in tmux
+  spot shell [name] [-- args]                      new session like the above, with a bash shell instead of a harness
+  spot attach [name]                               reattach from any terminal; wakes the VM and resumes the conversation
+  spot ls                                          sessions of the current repository: running, stopped or exited
+  spot rm <name>                                   discard a session's worktree and branch on the VM
+  spot run [--] <cmd...>                           run a command on the VM against the current working tree
+  spot open <vm-port> [local-port]                 forward a VM port to the Mac and open it in the browser
+  spot up | status                                 start or inspect the VM
+  spot down | restart [--force]                    stop, or stop and start, the VM; refuses while a terminal is attached
+  spot ssh [cmd]                                   shell on the VM
+  spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
+  spot auth < key.json                             store the service account key in the login Keychain
 
 While attached, ports listening on the VM (1024-10000) are forwarded to the
 same localhost port on the Mac, and the Mac's cua-driver is available to the

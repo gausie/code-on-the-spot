@@ -87,9 +87,7 @@ func (a *App) autoForward(ctx context.Context, ctl, tmuxTarget string) {
 	forwarded := map[int]bool{}
 	reported := map[int]bool{}
 	var seen []int
-	tell := func(msg string) {
-		_ = a.attached(ctl, "tmux display-message -d 5000 -t "+tmuxTarget+" "+shellQuote(msg)).Run()
-	}
+	tell := func(msg string) { a.notice(ctl, tmuxTarget, msg) }
 	for {
 		select {
 		case <-ctx.Done():

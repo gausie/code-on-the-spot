@@ -1,12 +1,13 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -28,13 +29,14 @@ type session struct {
 	Args    []string `json:"args,omitzero"`
 }
 
-var harnesses = []string{"claude", "codex", "agy", "shell"}
+var harnesses = []string{"claude", "codex", "agy", "opencode", "shell"}
 
 var (
 	unsafeName = regexp.MustCompile(`[^A-Za-z0-9_-]`)
 	validName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
-	validUUID  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	validSHA   = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+	// Claude's session IDs are UUIDs, opencode's start with ses_.
+	validID  = regexp.MustCompile(`^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|ses_[0-9a-f]{26})$`)
+	validSHA = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 )
 
 // checkName accepts one path component. run- is reserved for the worktrees
@@ -65,7 +67,8 @@ var yoloMode = map[string]struct{ flags, overrides []string }{
 	"claude": {[]string{"--dangerously-skip-permissions"}, []string{"--permission-mode", "--dangerously-skip-permissions"}},
 	"codex": {[]string{"--dangerously-bypass-approvals-and-sandbox"}, []string{"--approve-for-me", "-a", "--ask-for-approval", "-s", "--sandbox",
 		"--full-auto", "--dangerously-bypass-approvals-and-sandbox"}},
-	"agy": {[]string{"--dangerously-skip-permissions"}, []string{"--mode", "--dangerously-skip-permissions"}},
+	"agy":      {[]string{"--dangerously-skip-permissions"}, []string{"--mode", "--dangerously-skip-permissions"}},
+	"opencode": {[]string{"--dangerously-skip-permissions"}, []string{"--auto", "--yolo", "--dangerously-skip-permissions"}},
 }
 
 // args are the session's arguments, after the yolo mode flags unless the
@@ -87,6 +90,13 @@ func (s session) command(resume bool) string {
 		// bash exits with the status of the last command, 130 after a
 		// Ctrl-C: that must not read as a signal, which keeps the session.
 		return shellJoin(append([]string{"bash", "-l"}, args...)) + "; rc=$?; [ $rc -lt 128 ] || rc=1; (exit $rc)"
+	}
+	if s.Harness == "opencode" {
+		// --session opens the session, or creates it with that ID on the
+		// first prompt: a resume needs nothing else. --standalone gives the
+		// session a server of its own instead of the shared background
+		// service, which a stale server on its fixed port would block.
+		return shellJoin(append([]string{"opencode", "--standalone", "--session", s.ID}, args...))
 	}
 	if !resume {
 		if s.Harness == "claude" {
@@ -132,7 +142,7 @@ func (a *App) readSession(r repo, name string) (*session, error) {
 		return nil, err
 	}
 	// The state file is on the VM; its fields end up in shell commands.
-	if !slices.Contains(harnesses, s.Harness) || !validSHA.MatchString(s.Base) || (s.ID != "" && !validUUID.MatchString(s.ID)) {
+	if !slices.Contains(harnesses, s.Harness) || !validSHA.MatchString(s.Base) || (s.ID != "" && !validID.MatchString(s.ID)) {
 		return nil, fmt.Errorf("session %s has invalid state", name)
 	}
 	return &s, nil
@@ -183,8 +193,11 @@ fi`, shellQuote("/data/work/"+r.name+"/.spot"), shellQuote(r.statePath(name)), c
 		return fmt.Errorf("push HEAD to the VM: %w", err)
 	}
 	s := session{Harness: harness, Base: base, Args: args}
-	if harness == "claude" {
+	switch harness {
+	case "claude":
 		s.ID = newUUID()
+	case "opencode":
+		s.ID = "ses_" + strings.ReplaceAll(newUUID(), "-", "")[:26]
 	}
 	state, err := json.Marshal(s)
 	if err != nil {
@@ -223,6 +236,11 @@ func (r repo) exitPath(name string) string {
 // A claim older than 10 minutes is from a finish that died.
 func (r repo) finishingPath(name string) string {
 	return "/data/work/" + r.name + "/.spot/" + name + ".finishing"
+}
+
+// uploadsDir holds the files dropped onto the session's terminals.
+func (r repo) uploadsDir(name string) string {
+	return "/data/work/" + r.name + "/.spot/uploads/" + name
 }
 
 // startingPath is held while a terminal creates the session.
@@ -297,16 +315,12 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 			failures = 0
 			// Quiet: a lost connection is reported below, on a clean screen.
 			attach := a.ssh([]string{"-t", "-o", "ControlPath=" + fwd.ctl, "-o", "LogLevel=QUIET"}, "tmux attach -t "+tmux)
-			attach.Stdin, attach.Stdout, attach.Stderr = os.Stdin, os.Stdout, os.Stderr
+			attach.Stdout, attach.Stderr = os.Stdout, os.Stderr
 			fwdCtx, stopForwarding := context.WithCancel(ctx)
 			go a.autoForward(fwdCtx, fwd.ctl, tmux)
 			// A closed terminal or SIGTERM cancels ctx; end the attach so the
 			// cleanup below still runs.
-			if err = attach.Start(); err == nil {
-				stopKill := context.AfterFunc(ctx, func() { _ = attach.Process.Kill() })
-				err = attach.Wait()
-				stopKill()
-			}
+			err = a.runAttach(ctx, attach, dropTarget{ctl: fwd.ctl, dir: r.uploadsDir(name), tmux: tmux})
 			stopForwarding()
 			if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 255 {
 				lost = true
@@ -430,16 +444,19 @@ func (a *App) waitForReconnect(ctx context.Context, since time.Time, name string
 
 // waitEnter waits for a line on stdin or for ctx to end.
 func waitEnter(ctx context.Context) error {
-	line := make(chan error, 1)
-	go func() {
-		_, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		line <- err
-	}()
-	select {
-	case err := <-line:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
+	keys := stdinKeys()
+	for {
+		select {
+		case b, ok := <-keys:
+			if !ok {
+				return io.EOF
+			}
+			if bytes.ContainsAny(b, "\r\n") {
+				return nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 }
 
@@ -584,9 +601,10 @@ git -C %[2]s worktree prune
 for br in %[7]s %[8]s; do
   if git -C %[2]s rev-parse -q --verify "refs/heads/$br" >/dev/null; then git -C %[2]s branch -q -D "$br"; fi
 done
-rm -f %[4]s %[5]s %[9]s %[10]s`,
+rm -f %[4]s %[5]s %[9]s %[10]s
+rm -rf %[13]s`,
 		r.tmuxTarget(name), shellQuote(r.mirror()), shellQuote(r.work(name)), shellQuote(r.statePath(name)), shellQuote(r.exitPath(name)), flag,
-		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"), shellQuote(r.finishingPath(name)), shellQuote(r.stoppedPath(name)), guard, name)
+		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"), shellQuote(r.finishingPath(name)), shellQuote(r.stoppedPath(name)), guard, name, shellQuote(r.uploadsDir(name)))
 	if _, err := a.remote(script); err != nil {
 		return fmt.Errorf("remove session %s: %w", name, err)
 	}
@@ -642,9 +660,9 @@ func (a *App) pickSession(r repo) (string, error) {
 }
 
 func (a *App) login(harness string) error {
-	cmd := map[string]string{"claude": "claude", "codex": "codex login --device-auth", "agy": "agy"}[harness]
+	cmd := map[string]string{"claude": "claude", "codex": "codex login --device-auth", "agy": "agy", "opencode": "opencode auth login"}[harness]
 	if cmd == "" {
-		return errors.New("usage: spot login claude|codex|agy")
+		return errors.New("usage: spot login claude|codex|agy|opencode")
 	}
 	ssh := a.ssh([]string{"-t"}, "bash -lc "+shellQuote(cmd))
 	ssh.Stdin, ssh.Stdout, ssh.Stderr = os.Stdin, os.Stdout, os.Stderr

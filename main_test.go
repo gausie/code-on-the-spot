@@ -35,6 +35,11 @@ func TestSessionCommand(t *testing.T) {
 	assert.Equal(t, `bash -l; rc=$?; [ $rc -lt 128 ] || rc=1; (exit $rc)`, session{Harness: "shell"}.command(false))
 	assert.Equal(t, `bash -l --norc; rc=$?; [ $rc -lt 128 ] || rc=1; (exit $rc)`, session{Harness: "shell", Args: []string{"--norc"}}.command(true))
 
+	oc := session{Harness: "opencode", ID: "ses_1", Args: []string{"-p", "hi"}}
+	assert.Equal(t, `opencode --standalone --session ses_1 --dangerously-skip-permissions -p hi`, oc.command(false))
+	assert.Equal(t, `opencode --standalone --session ses_1 --dangerously-skip-permissions -p hi`, oc.command(true))
+	assert.Equal(t, `opencode --standalone --session ses_1 --auto`, session{Harness: "opencode", ID: "ses_1", Args: []string{"--auto"}}.command(true))
+
 	// A mode the user chose replaces yolo mode.
 	assert.Equal(t, `claude --session-id 1 --permission-mode plan`, session{Harness: "claude", ID: "1", Args: []string{"--permission-mode", "plan"}}.command(false))
 	assert.Equal(t, `codex -s read-only`, session{Harness: "codex", Args: []string{"-s", "read-only"}}.command(false))
