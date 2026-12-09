@@ -413,6 +413,13 @@ func (a *App) status(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if !a.dedicated {
+		d := *a
+		d.useDedicated()
+		if di, err := d.instance(ctx); err == nil && di != nil {
+			fmt.Printf("%s: %s (spot status --dedicated)\n", di.Name, di.Status)
+		}
+	}
 	if inst == nil {
 		fmt.Printf("%s: not created (spot up creates it)\n", a.cfg.Name)
 		return nil

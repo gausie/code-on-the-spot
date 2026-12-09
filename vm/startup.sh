@@ -125,7 +125,17 @@ For browser work, open pages in a separate driver-owned Chrome profile:
 `browser_prepare` with `allow_launch: true` and `profile: {"mode": "isolated_named", "name": "spot"}`.
 Use the user'"'"'s own signed-in Chrome profile (`strategy: {"kind": "existing_profile"}`) only when the task
 needs their logged-in sessions, and say why before attaching to it.
-Ports listening on this VM are forwarded to the Mac, so `http://localhost:<port>` works in that browser.'
+Ports listening on this VM are forwarded to the Mac, so `http://localhost:<port>` works in that browser.
+
+# Running on spot
+
+You run on a GCP VM that spot manages, in a git worktree of your own session; the user'"'"'s Mac terminal is attached to it.
+- `spot-info` shows this session (name, branch, VM, your conversation ID) and the earlier sessions of this repository
+  with their conversation IDs and transcripts: use it to find previous work. The `SPOT_*` environment variables hold the same.
+- When you exit, your commits reach the user'"'"'s Mac as the branch `spot/<session>`.
+- Files the user drops onto the terminal arrive under `$SPOT_UPLOADS`.
+- Other sessions share this VM and its ports. Before starting a server, check that its port is free (`ss -ltnp`),
+  and pick another port if another session holds it; never stop another session'"'"'s processes.'
 for g in ~/.claude/CLAUDE.md ~/.codex/AGENTS.md ~/.gemini/GEMINI.md ~/.config/opencode/AGENTS.md; do
   mkdir -p "$(dirname "$g")"
   if [ ! -s "$g" ] || head -1 "$g" | grep -q '^<!-- spot: managed -->$'; then printf '%s\n' "$guide" > "$g"; fi
@@ -343,6 +353,97 @@ set -g status-left-length 40
 set -g status-right-length 60
 set -g status-right '#{?#{==:#{pane_title},#{host}},,"#{=40:pane_title}" }%H:%M'
 EOF
+
+cat > /usr/local/bin/spot-info <<'EOF'
+#!/usr/bin/python3
+# spot-info [REPO]: this spot session (from the SPOT_* environment) and the
+# sessions of the repository on this VM, earlier ones included, with the
+# harness conversation IDs and transcripts that find their work again.
+import glob, json, os, sys, time
+
+env = {k: v for k, v in os.environ.items() if k.startswith("SPOT_")}
+repo = sys.argv[1] if len(sys.argv) > 1 else env.get("SPOT_REPO", "")
+home = os.path.expanduser("~")
+
+
+def conversations(harness, worktree, sid):
+    """Conversation IDs and transcript paths of a session's harness."""
+    out = []
+    if harness == "claude" and sid:
+        out += glob.glob(f"{home}/.claude/projects/*/{sid}.jsonl") or [f"claude --resume {sid}"]
+    elif harness == "opencode" and sid:
+        out.append(f"opencode --session {sid}")
+    elif harness == "codex":
+        for f in sorted(glob.glob(f"{home}/.codex/sessions/*/*/*/rollout-*.jsonl")):
+            try:
+                with open(f) as fh:
+                    meta = json.loads(fh.readline()).get("payload", {})
+            except (OSError, ValueError):
+                continue
+            if meta.get("cwd") == worktree:
+                out.append(f"{meta.get('id', '?')} {f}")
+    elif harness == "agy":
+        seen = []
+        try:
+            with open(f"{home}/.gemini/antigravity-cli/history.jsonl") as fh:
+                for line in fh:
+                    try:
+                        h = json.loads(line)
+                    except ValueError:
+                        continue
+                    c = h.get("conversationId")
+                    if h.get("workspace") == worktree and c and c not in seen:
+                        seen.append(c)
+        except OSError:
+            pass
+        out += [f"{c} {home}/.gemini/antigravity-cli/conversations/{c}.db" for c in seen]
+    return out
+
+
+if env:
+    print("This session")
+    for k in sorted(env):
+        print(f"  {k}={env[k]}")
+if not repo:
+    sys.exit(0)
+spot = f"/data/work/{repo}/.spot"
+sessions = {}
+try:
+    with open(f"{spot}/history.jsonl") as fh:
+        for line in fh:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            s = sessions.setdefault(e.get("session"), {})
+            if e.get("event") == "start":
+                s.update(e)
+            else:
+                s["removed"] = e.get("time")
+                s["head"] = e.get("head")
+except OSError:
+    pass
+for f in glob.glob(f"{spot}/*.json"):
+    name = os.path.basename(f)[:-5]
+    try:
+        st = json.load(open(f))
+    except (OSError, ValueError):
+        continue
+    s = sessions.setdefault(name, {})
+    s.setdefault("session", name)
+    s.setdefault("harness", st.get("harness"))
+    s.setdefault("id", st.get("id", ""))
+    s.setdefault("worktree", f"/data/work/{repo}/{name}")
+    s.setdefault("time", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.path.getmtime(f))))
+    s["live"] = True
+print(f"\nSessions of {repo} on this VM (oldest first)")
+for name, s in sorted(sessions.items(), key=lambda kv: kv[1].get("time", "")):
+    state = "live" if s.get("live") else f"removed {s.get('removed', '')}, last commit {s.get('head') or 'none'}"
+    print(f"  {name}: {s.get('harness', '?')}, started {s.get('time', '?')}, branch spot/{name}, {state}")
+    for c in conversations(s.get("harness"), s.get("worktree", ""), s.get("id", "")):
+        print(f"    {c}")
+EOF
+chmod 755 /usr/local/bin/spot-info
 
 cat > /usr/local/bin/spot-exec <<'EOF'
 #!/bin/bash
@@ -565,6 +666,7 @@ for state in /data/work/*/.spot/*.json; do
   for br in "spot/$name" "spot/$name-head"; do
     if git -C "$m" rev-parse -q --verify "refs/heads/$br" >/dev/null; then git -C "$m" branch -q -D "$br" || continue 2; fi
   done
+  printf '{"event":"removed","time":"%s","session":"%s","by":"spot-gc"}\n' "$(date -u +%FT%TZ)" "$name" >> "$spotdir/history.jsonl"
   rm -f "$state" "$spotdir/$name".{exit,finishing,stopped}
   rm -rf "$spotdir/uploads/$name"
   log "removed empty session $repo/$name"

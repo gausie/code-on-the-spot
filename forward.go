@@ -60,6 +60,7 @@ func (a *App) forward(ctl, op string, port int) error {
 		for _, host := range []string{"127.0.0.1", "::1"} {
 			if c, err := net.DialTimeout("tcp", net.JoinHostPort(host, strconv.Itoa(port)), 300*time.Millisecond); err == nil {
 				_ = c.Close()
+				logger.Info("port taken on the Mac", "port", port, "host", host)
 				return fmt.Errorf("port %d is taken on the Mac", port)
 			}
 		}
@@ -67,8 +68,11 @@ func (a *App) forward(ctl, op string, port int) error {
 	spec := fmt.Sprintf("127.0.0.1:%d:localhost:%d", port, port)
 	out, err := exec.Command("ssh", "-F", a.sshConfig, "-o", "ControlPath="+ctl, "-O", op, "-L", spec, sshHost).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("%s port %d: %s", op, port, strings.TrimSpace(string(out)))
+		err = fmt.Errorf("%s port %d: %s", op, port, strings.TrimSpace(string(out)))
+		logger.Warn("port forward failed", "op", op, "port", port, "err", err)
+		return err
 	}
+	logger.Info("port forward", "op", op, "port", port)
 	return nil
 }
 
@@ -76,7 +80,9 @@ func (a *App) forward(ctl, op string, port int) error {
 // over a connection of its own. It ends with the attach, and its errors
 // stay off the terminal, which shows the harness.
 func (a *App) attached(ctl, remote string) *exec.Cmd {
-	return a.ssh([]string{"-o", "ControlPath=" + ctl, "-o", "ControlMaster=no", "-o", "LogLevel=QUIET"}, remote)
+	cmd := a.ssh([]string{"-o", "ControlPath=" + ctl, "-o", "ControlMaster=no"}, remote)
+	cmd.Stderr = logLines("ssh over the attach", "remote", remote)
+	return cmd
 }
 
 // autoForward forwards every port that listens on the VM for two polls in
@@ -233,7 +239,7 @@ func (a *App) startForwarding() (*forwarding, error) {
 	}
 	f.master = a.ssh(flags, "cat >/dev/null")
 	var stderr strings.Builder
-	f.master.Stderr = &stderr
+	f.master.Stderr = io.MultiWriter(&stderr, logLines("ssh attach master", "ctl", f.ctl))
 	alive, err := f.master.StdinPipe()
 	if err != nil {
 		return nil, err

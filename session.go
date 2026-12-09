@@ -167,6 +167,11 @@ func (a *App) startSession(ctx context.Context, harness, name string, args []str
 		a.say("reusing session %s", name)
 		return a.attachLoop(ctx, r, name)
 	}
+	if a.dedicated {
+		if err := a.checkDedicatedFree(); err != nil {
+			return err
+		}
+	}
 	// Two terminals starting the same name: only one gets the claim, and the
 	// other must not replace its branch or worktree.
 	claim := shellQuote(r.startingPath(name))
@@ -217,8 +222,17 @@ git -C %[2]s worktree add -q %[3]s %[4]s`,
 	if _, err := a.copyIncludes(r, "tar -x -C "+shellQuote(w)); err != nil {
 		return err
 	}
-	if _, err := a.remote(fmt.Sprintf("printf '%%s' %s > %s && rmdir %s", shellQuote(string(state)), shellQuote(r.statePath(name)), claim)); err != nil {
+	started, err := json.Marshal(map[string]string{"event": "start", "time": time.Now().UTC().Format(time.RFC3339), "session": name,
+		"harness": harness, "id": s.ID, "branch": branch, "worktree": w, "vm": a.cfg.Name})
+	if err != nil {
+		return err
+	}
+	if _, err := a.remote(fmt.Sprintf("printf '%%s' %s > %s && printf '%%s\\n' %s >> %s && rmdir %s", shellQuote(string(state)), shellQuote(r.statePath(name)),
+		shellQuote(string(started)), shellQuote(r.historyPath()), claim)); err != nil {
 		return fmt.Errorf("save the session state on the VM: %w", err)
+	}
+	if a.dedicated {
+		a.markDedicated(r, name, true)
 	}
 	if err := a.launch(r, name, s, false); err != nil {
 		return err
@@ -239,6 +253,28 @@ func (r repo) finishingPath(name string) string {
 }
 
 // uploadsDir holds the files dropped onto the session's terminals.
+// historyPath is the repository's session log on the VM, which spot-info
+// reads: one JSON line per started and removed session.
+func (r repo) historyPath() string { return "/data/work/" + r.name + "/.spot/history.jsonl" }
+
+// sessionEnv is the env command that hands the harness its spot context,
+// which spot-info prints and the guidance points to.
+func (a *App) sessionEnv(r repo, name string, s session) string {
+	vars := []string{
+		"SPOT_REPO=" + r.name,
+		"SPOT_SESSION=" + name,
+		"SPOT_BRANCH=spot/" + name,
+		"SPOT_HARNESS=" + s.Harness,
+		"SPOT_VM=" + a.cfg.Name,
+		"SPOT_WORKTREE=" + r.work(name),
+		"SPOT_UPLOADS=" + r.uploadsDir(name),
+	}
+	if s.ID != "" {
+		vars = append(vars, "SPOT_CONVERSATION_ID="+s.ID)
+	}
+	return "env " + shellJoin(vars)
+}
+
 func (r repo) uploadsDir(name string) string {
 	return "/data/work/" + r.name + "/.spot/uploads/" + name
 }
@@ -260,7 +296,7 @@ func (r repo) stoppedPath(name string) string {
 func (a *App) launch(r repo, name string, s session, resume bool) error {
 	exit := shellQuote(r.exitPath(name))
 	// spot-term carries the harness's notifications through tmux to the Mac.
-	inner := "spot-term bash -c " + shellQuote(s.command(resume)) + "; rc=$?; [ $rc -lt 128 ] && echo $rc > " + exit
+	inner := a.sessionEnv(r, name, s) + " spot-term bash -c " + shellQuote(s.command(resume)) + "; rc=$?; [ $rc -lt 128 ] && echo $rc > " + exit
 	_, err := a.remote(fmt.Sprintf("rm -f %s; touch %s; tmux new-session -d -s %s -c %s %s",
 		exit, shellQuote(r.statePath(name)), shellQuote(r.tmuxName(name)), shellQuote(r.work(name)),
 		shellQuote("bash -lc "+shellQuote(inner))))
@@ -313,15 +349,18 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 			}
 		} else {
 			failures = 0
-			// Quiet: a lost connection is reported below, on a clean screen.
-			attach := a.ssh([]string{"-t", "-o", "ControlPath=" + fwd.ctl, "-o", "LogLevel=QUIET"}, "tmux attach -t "+tmux)
-			attach.Stdout, attach.Stderr = os.Stdout, os.Stderr
+			// ssh's own messages go to the log: a lost connection is
+			// reported below, on a clean screen.
+			attach := a.ssh([]string{"-t", "-o", "ControlPath=" + fwd.ctl}, "tmux attach -t "+tmux)
+			attach.Stdout, attach.Stderr = os.Stdout, logLines("ssh attach", "session", name)
+			logger.Info("attach", "session", name, "ctl", fwd.ctl)
 			fwdCtx, stopForwarding := context.WithCancel(ctx)
 			go a.autoForward(fwdCtx, fwd.ctl, tmux)
 			// A closed terminal or SIGTERM cancels ctx; end the attach so the
 			// cleanup below still runs.
 			err = a.runAttach(ctx, attach, dropTarget{ctl: fwd.ctl, dir: r.uploadsDir(name), tmux: tmux})
 			stopForwarding()
+			logger.Info("attach ended", "session", name, "err", err)
 			if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 255 {
 				lost = true
 				// tmux never got to restore the terminal: leave its screen
@@ -596,17 +635,22 @@ func (a *App) removeSession(r repo, name string, force bool, guard string) error
 	script := fmt.Sprintf(`set -e
 %[11]s || { echo "spot: another terminal took over session %[12]s" >&2; exit 3; }
 tmux kill-session -t %[1]s 2>/dev/null || true
+head=$(git -C %[2]s rev-parse -q --verify refs/heads/%[7]s || true)
 if [ -d %[3]s ]; then git -C %[2]s worktree remove %[6]s%[3]s; fi
 git -C %[2]s worktree prune
 for br in %[7]s %[8]s; do
   if git -C %[2]s rev-parse -q --verify "refs/heads/$br" >/dev/null; then git -C %[2]s branch -q -D "$br"; fi
 done
+printf '{"event":"removed","time":"%%s","session":"%[12]s","head":"%%s"}\n' "$(date -u +%%FT%%TZ)" "$head" >> %[14]s
 rm -f %[4]s %[5]s %[9]s %[10]s
 rm -rf %[13]s`,
 		r.tmuxTarget(name), shellQuote(r.mirror()), shellQuote(r.work(name)), shellQuote(r.statePath(name)), shellQuote(r.exitPath(name)), flag,
-		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"), shellQuote(r.finishingPath(name)), shellQuote(r.stoppedPath(name)), guard, name, shellQuote(r.uploadsDir(name)))
+		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"), shellQuote(r.finishingPath(name)), shellQuote(r.stoppedPath(name)), guard, name, shellQuote(r.uploadsDir(name)), shellQuote(r.historyPath()))
 	if _, err := a.remote(script); err != nil {
 		return fmt.Errorf("remove session %s: %w", name, err)
+	}
+	if a.dedicated {
+		a.markDedicated(r, name, false)
 	}
 	a.say("removed session %s", name)
 	return nil

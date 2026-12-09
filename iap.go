@@ -82,9 +82,11 @@ func iapTunnel(ctx context.Context, ts oauth2.TokenSource, project, zone, instan
 		if _, ok := errors.AsType[iapDropError](err); !ok {
 			return err
 		}
+		logger.Info("iap tunnel dropped, reconnecting", "instance", instance, "err", err)
 		if ws, err = t.reconnect(ctx); err != nil {
 			return err
 		}
+		logger.Info("iap tunnel reconnected", "instance", instance)
 	}
 }
 

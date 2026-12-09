@@ -15,6 +15,31 @@ When asked for a change, do all of this without asking again:
 
 CI (`.github/workflows/ci.yml`) runs `make check` on Linux and macOS for every push and pull request.
 
+## Debugging
+
+Start from the Mac's log, then look at the VM the session runs on.
+
+- `~/.config/spot/log/spot.log` (and `.1`, `.2`): one line per event with `pid` and `cmd`.
+  `grep 'pid=<pid>'` follows one terminal; `msg="ssh attach"` and `msg="ssh over the attach"` hold ssh's own errors,
+  `msg="port forward failed"` and `msg="port taken on the Mac"` explain missing ports,
+  `msg="iap tunnel dropped, reconnecting"` shows network drops.
+- Two VMs: the shared one (`spot`) and the dedicated one (`spot-dedicated`).
+  Every command takes `--dedicated` to talk to the second, for example `spot status --dedicated` or `spot ssh --dedicated`.
+  `~/.config/spot/dedicated/<repo>/<session>` marks which sessions live there; each VM has its own `ssh_config*`.
+- `spot status` shows the VM, disk, running jobs and tmux sessions.
+  `spot ssh tmux ls` lists the sessions; tmux session names are `<repo>-<session>`.
+- On the VM, per repository in `/data/work/<repo>/.spot/`: `<session>.json` (state), `history.jsonl` (starts and removals),
+  `.exit`, `.finishing` and `.stopped` markers, and `uploads/`.
+  `spot-info <repo>` prints the sessions with their conversation IDs and transcripts.
+- `/run/spot/agents/<pane>` holds each harness's reported state (`working` or `idle`), which the idle watchdog reads.
+- VM logs: `/data/spot-idle.log` (idle decisions and stops, disk cleanup), `journalctl -t spot-gc` (session cleanup),
+  `/var/log/spot-startup.log` (the boot script), `journalctl -u ssh` (sshd); read them with `spot ssh`.
+- Ports: `spot ssh ss -Hltnp` lists what listens on the VM and which process owns it;
+  on the Mac, `lsof -nP -iTCP -sTCP:LISTEN | grep ssh` lists the forwards.
+  Sessions share the VM's ports: two sessions that start the same server on the same port collide,
+  and a Mac port can be forwarded by only one attached terminal at a time.
+- Stops and starts of the VM: `gcloud compute operations list --filter='targetLink~instances/spot'` or the audit log.
+
 ## Layout
 
 - `main.go`: commands and help text.
@@ -25,6 +50,8 @@ CI (`.github/workflows/ci.yml`) runs `make check` on Linux and macOS for every p
 - `vm.go`, `gcp.go`: creating, starting and stopping the VM, SSH config, network and firewall checks.
 - `auth.go`, `iap.go`, `keychain_*.go`: the service account key, access tokens and the IAP tunnel.
 - `vm/startup.sh`: the VM's startup script (installs, `spot-term`, `spot-exec`, `spot-run`, `spot-idle`, `spot-gc`, `spot-prune`).
+- `dedicated.go`: the dedicated VM (`--dedicated`).
+- `log.go`: the rolling log.
 - `budgetguard/`: the budget guard Cloud Run function, a module of its own.
 
 ## Rules

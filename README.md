@@ -55,6 +55,7 @@ spot down | restart [--force]                    stop, or stop and start, the VM
 spot ssh [cmd]                                   shell on the VM
 spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
 spot auth < key.json                             store the service account key in the login Keychain
+--dedicated                                      on any command: use the dedicated VM, one session at a time
 ```
 
 ### Sessions
@@ -77,6 +78,11 @@ and pastes their VM paths instead.
 This applies to a paste that consists only of existing absolute paths, inside bracketed paste, which every harness turns on.
 Uploads stay outside the worktree and are removed with the session.
 opencode runs with `--standalone`, a server of its own per session instead of its shared background service.
+The harness gets its spot context in `SPOT_*` environment variables (repository, session, branch, VM, worktree, uploads,
+and Claude's and opencode's conversation ID), and the guidance tells it about `spot-info`:
+that command prints the current session and every session of the repository on the VM, earlier ones included,
+with the conversation IDs and transcript paths that find their work again.
+It reads `/data/work/<repo>/.spot/history.jsonl`, where spot records each started and removed session.
 
 When the harness exits, spot moves `spot/<name>` to the worktree's `HEAD`, fetches it into the local branch `spot/<name>`,
 and removes the worktree unless it holds uncommitted changes.
@@ -98,6 +104,18 @@ Claude and opencode resume by the session ID spot chose at launch, Codex and agy
 
 The exit marker is written only when the harness exits with a status below 128.
 A harness killed by a signal (VM shutdown, preemption) leaves none, so its session is resumed rather than finished.
+
+### Dedicated VM
+
+Benchmarks need CPUs no other session competes for.
+`--dedicated` on any command uses a second VM, `<name>-dedicated` with a data disk of its own,
+of the same machine type and with the same idle stop:
+`spot claude --dedicated bench` starts a session there, and `spot down --dedicated` stops it.
+It holds one session at a time; starting a second one is refused while the first runs.
+Its first start installs the toolchains like the shared VM's, and the harnesses need signing in there once (`spot login claude --dedicated`).
+spot remembers which sessions are on it (`~/.config/spot/dedicated/`), so `spot attach` and `spot rm` find them without the flag,
+and `spot ls` and `spot status` mention them.
+The VM is still a Spot VM on a shared host: it removes neighbours among your sessions, not Google's.
 
 ### spot run
 
@@ -331,6 +349,13 @@ Accepted trade-offs:
 - Toolchains and harnesses are installed from their latest releases on first boot, over HTTPS, without pinned digests.
 
 Open issues are listed in `KNOWN_ISSUES.md`.
+
+## Debugging
+
+spot logs every command, everything it tells you, attaches and their end, reconnects of the IAP tunnel, port forwards
+and the error output of its ssh processes to `~/.config/spot/log/spot.log` (rotated at 10 MB, two old files kept).
+Each line carries the process ID and command, so the lines of one terminal can be told apart.
+`AGENTS.md` lists where to look on the VM.
 
 ## Development
 

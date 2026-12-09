@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"google.golang.org/api/compute/v1"
 )
@@ -29,11 +30,12 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
   spot ssh [cmd]                                   shell on the VM
   spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
   spot auth < key.json                             store the service account key in the login Keychain
+  --dedicated                                      on any command: use the dedicated VM, one session at a time
 
 While attached, ports listening on the VM (1024-10000) are forwarded to the
 same localhost port on the Mac, and the Mac's cua-driver is available to the
 agent on the VM. The VM stops itself after idle_minutes without activity.
-Config: ~/.config/spot/config.json.
+Config: ~/.config/spot/config.json. Log: ~/.config/spot/log/spot.log.
 `
 
 // App holds what every command needs.
@@ -46,10 +48,13 @@ type App struct {
 	// allowStart lets ensureUp start a stopped VM; a reconnect clears it
 	// until it knows the VM was preempted or the user asked.
 	allowStart bool
+	dedicated  bool // working on the dedicated VM (see dedicated.go)
 }
 
 func (a *App) say(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "spot: "+format+"\n", args...)
+	msg := fmt.Sprintf(format, args...)
+	logger.Info("say", "msg", msg)
+	fmt.Fprintln(os.Stderr, "spot: "+msg)
 }
 
 func shellQuote(s string) string {
@@ -69,13 +74,15 @@ func shellJoin(args []string) string {
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGHUP, syscall.SIGTERM)
+	start := time.Now()
 	code, err := run(ctx, os.Args[1:])
 	stop()
+	if err != nil && code == 0 {
+		code = 1
+	}
+	logger.Info("exit", "code", code, "err", err, "took", time.Since(start).Round(time.Millisecond))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "spot:", err)
-		if code == 0 {
-			code = 1
-		}
 	}
 	os.Exit(code)
 }
@@ -88,6 +95,13 @@ func run(ctx context.Context, args []string) (int, error) {
 	dir, err := configDir()
 	if err != nil {
 		return 1, err
+	}
+	setupLog(dir, args)
+	logger.Info("start", "args", args)
+	args, dedicated := cutDedicated(args)
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, usage)
+		return 2, nil
 	}
 	cfg, err := loadConfig(dir)
 	if err != nil {
@@ -113,6 +127,9 @@ func run(ctx context.Context, args []string) (int, error) {
 		return 1, err
 	}
 	a := &App{cfg: cfg, dir: dir, sshConfig: filepath.Join(dir, "ssh_config"), gce: gce, exe: exe, allowStart: true}
+	if dedicated {
+		a.useDedicated()
+	}
 	cmd, rest := args[0], args[1:]
 
 	switch {
@@ -135,17 +152,23 @@ func run(ctx context.Context, args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if err := a.ensureUp(ctx); err != nil {
-			return 1, err
-		}
 		name := ""
 		if len(rest) == 1 {
 			name = rest[0]
 			if err := checkName(name); err != nil {
 				return 2, err
 			}
-		} else if name, err = a.pickSession(r); err != nil {
+			if a.isDedicated(r, name) {
+				a.useDedicated()
+			}
+		}
+		if err := a.ensureUp(ctx); err != nil {
 			return 1, err
+		}
+		if name == "" {
+			if name, err = a.pickSession(r); err != nil {
+				return 1, err
+			}
 		}
 		return 0, a.attachLoop(ctx, r, name)
 	case cmd == "ls" || cmd == "rm" && len(rest) == 1:
@@ -158,11 +181,20 @@ func run(ctx context.Context, args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
+		if cmd == "rm" && a.isDedicated(r, rest[0]) {
+			a.useDedicated()
+		}
 		if err := a.ensureUp(ctx); err != nil {
 			return 1, err
 		}
 		if cmd == "ls" {
-			return 0, a.listSessions(r)
+			err := a.listSessions(r)
+			if !a.dedicated {
+				for _, n := range a.dedicatedSessions(r) {
+					fmt.Printf("%-24s on the dedicated VM (spot ls --dedicated)\n", n)
+				}
+			}
+			return 0, err
 		}
 		return 0, a.removeSession(r, rest[0], true, "")
 	case cmd == "run":
