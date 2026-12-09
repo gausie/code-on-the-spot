@@ -163,7 +163,12 @@ You run on a GCP VM that spot manages, in a git worktree of your own session; th
   and pick another port if another session holds it; never stop another session'"'"'s processes.'
 for g in ~/.claude/CLAUDE.md ~/.codex/AGENTS.md ~/.gemini/GEMINI.md ~/.config/opencode/AGENTS.md; do
   mkdir -p "$(dirname "$g")"
-  if [ ! -s "$g" ] || head -1 "$g" | grep -q '^<!-- spot: managed -->$'; then printf '%s\n' "$guide" > "$g"; fi
+  # spot sync-config puts the user's own instructions from the Mac in
+  # ~/.spot/user-guides/; they follow spot's.
+  u=~/.spot/user-guides/${g#"$HOME"/}
+  if [ ! -s "$g" ] || head -1 "$g" | grep -q '^<!-- spot: managed -->$'; then
+    { printf '%s\n<!-- spot: end -->\n' "$guide"; if [ -s "$u" ]; then echo; cat "$u"; fi; } > "$g"
+  fi
 done
 jq --arg c "$cua" '.mcpServers["cua-driver"] = {command: $c, args: ["mcp", "--socket", "/run/spot/cua-driver.sock"]}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
 o=~/.config/opencode/opencode.json

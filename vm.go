@@ -140,6 +140,7 @@ func (a *App) ensureUp(ctx context.Context) error {
 		if err := a.createInstance(ctx); err != nil {
 			return fmt.Errorf("create instance: %w", err)
 		}
+		a.created = true
 		if inst, err = a.instance(ctx); err != nil {
 			return err
 		}
@@ -184,7 +185,15 @@ func (a *App) ensureUp(ctx context.Context) error {
 	if err := a.writeSSHConfig(inst); err != nil {
 		return err
 	}
-	return a.waitReady(ctx, inst)
+	if err := a.waitReady(ctx, inst); err != nil {
+		return err
+	}
+	if a.created {
+		if err := a.syncConfig(); err != nil {
+			a.say("harness config: %v; retry with spot sync-config", err)
+		}
+	}
+	return nil
 }
 
 // syncMetadata brings the VM's spot-managed metadata (startup script,

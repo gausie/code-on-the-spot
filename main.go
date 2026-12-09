@@ -30,6 +30,7 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
   spot down | restart [--force]                    stop, or stop and start, the VM; refuses while a terminal is attached
   spot ssh [cmd]                                   shell on the VM
   spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
+  spot sync-config                                 copy the harnesses' settings, instructions and skills to the VM
   spot auth < key.json                             store the service account key in the login Keychain
   --dedicated                                      on any command: use the dedicated VM, one session at a time
 
@@ -50,6 +51,7 @@ type App struct {
 	// allowStart lets ensureUp start a stopped VM; a reconnect clears it
 	// until it knows the VM was preempted or the user asked.
 	allowStart bool
+	created    bool // ensureUp created the VM, which then gets the harness config
 	dedicated  bool // working on the dedicated VM (see dedicated.go)
 }
 
@@ -239,6 +241,14 @@ func run(ctx context.Context, args []string) (int, error) {
 		return 0, a.open(ctx, remotePort, localPort)
 	case cmd == "up":
 		return 0, a.ensureUp(ctx)
+	case cmd == "sync-config" && len(rest) == 0:
+		if err := a.ensureUp(ctx); err != nil {
+			return 1, err
+		}
+		if a.created {
+			return 0, nil // ensureUp copied it
+		}
+		return 0, a.syncConfig()
 	case (cmd == "down" || cmd == "restart") && len(rest) <= 1:
 		force := len(rest) == 1
 		if force && rest[0] != "--force" {

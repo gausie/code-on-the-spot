@@ -55,6 +55,7 @@ spot up | status                                 start or inspect the VM
 spot down | restart [--force]                    stop, or stop and start, the VM; refuses while a terminal is attached
 spot ssh [cmd]                                   shell on the VM
 spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
+spot sync-config                                 copy the harnesses' settings, instructions and skills to the VM
 spot auth < key.json                             store the service account key in the login Keychain
 --dedicated                                      on any command: use the dedicated VM, one session at a time
 ```
@@ -145,7 +146,23 @@ Benchmarks need CPUs no other session competes for.
 of the same machine type and with the same idle stop:
 `spot claude --dedicated bench` starts a session there, and `spot down --dedicated` stops it.
 It holds one session at a time; starting a second one is refused while the first runs.
-Its first start installs the toolchains like the shared VM's, and the harnesses need signing in there once (`spot login claude --dedicated`).
+Its first start installs the toolchains like the shared VM's and copies your harness configuration (see below),
+and the harnesses need signing in there once (`spot login claude --dedicated`).
+
+### Harness configuration
+
+When spot creates a VM, and on `spot sync-config`, it copies the harnesses' configuration from the Mac's home to the VM's:
+skills, commands, agents and output styles (`~/.claude/`, `~/.codex/prompts` and `skills`, `~/.agents/skills`, `~/.gemini/commands`,
+`~/.config/opencode/` agents and commands), Claude Code's `settings.json`, and the global instructions
+(`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md`, `~/.config/opencode/AGENTS.md`),
+which follow spot's own guidance in the same file on the VM.
+Credentials never move, API keys included: each VM signs in with `spot login`,
+because a subscription login copied to a second machine can sign the first one out when its token refreshes.
+For the same reason spot leaves out hidden files (`.env`, `.git`), files whose names suggest secrets (`auth.json`, `*token*`, `*.pem`),
+links that leave the home folder, and the settings that hold secrets or run Mac programs:
+`env`, `apiKeyHelper`, `hooks`, `statusLine`, plugins and the like.
+Codex's `config.toml` and opencode's `opencode.json` stay on the Mac; they hold MCP servers and provider settings for the Mac.
+Files the VM's own installs link into these folders (cua-driver's skill) stay as they are.
 spot remembers which sessions are on it (`~/.config/spot/dedicated/`), so `spot attach` and `spot rm` find them without the flag,
 and `spot ls` and `spot status` mention them.
 The VM is still a Spot VM on a shared host: it removes neighbours among your sessions, not Google's.
