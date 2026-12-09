@@ -268,6 +268,7 @@ func (a *App) sessionEnv(r repo, name string, s session) string {
 		"SPOT_VM=" + a.cfg.Name,
 		"SPOT_WORKTREE=" + r.work(name),
 		"SPOT_UPLOADS=" + r.uploadsDir(name),
+		"SPOT_OUTBOX=" + r.outboxDir(name),
 	}
 	if s.ID != "" {
 		vars = append(vars, "SPOT_CONVERSATION_ID="+s.ID)
@@ -356,6 +357,7 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 			logger.Info("attach", "session", name, "ctl", fwd.ctl)
 			fwdCtx, stopForwarding := context.WithCancel(ctx)
 			go a.autoForward(fwdCtx, fwd.ctl, tmux)
+			go a.pollOutbox(fwdCtx, fwd.ctl, tmux, r, name)
 			// A closed terminal or SIGTERM cancels ctx; end the attach so the
 			// cleanup below still runs.
 			err = a.runAttach(ctx, attach, dropTarget{ctl: fwd.ctl, dir: r.uploadsDir(name), tmux: tmux})
@@ -643,9 +645,9 @@ for br in %[7]s %[8]s; do
 done
 printf '{"event":"removed","time":"%%s","session":"%[12]s","head":"%%s"}\n' "$(date -u +%%FT%%TZ)" "$head" >> %[14]s
 rm -f %[4]s %[5]s %[9]s %[10]s
-rm -rf %[13]s`,
+rm -rf %[13]s %[15]s`,
 		r.tmuxTarget(name), shellQuote(r.mirror()), shellQuote(r.work(name)), shellQuote(r.statePath(name)), shellQuote(r.exitPath(name)), flag,
-		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"), shellQuote(r.finishingPath(name)), shellQuote(r.stoppedPath(name)), guard, name, shellQuote(r.uploadsDir(name)), shellQuote(r.historyPath()))
+		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"), shellQuote(r.finishingPath(name)), shellQuote(r.stoppedPath(name)), guard, name, shellQuote(r.uploadsDir(name)), shellQuote(r.historyPath()), shellQuote(r.outboxDir(name)))
 	if _, err := a.remote(script); err != nil {
 		return fmt.Errorf("remove session %s: %w", name, err)
 	}

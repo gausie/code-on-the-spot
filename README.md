@@ -77,8 +77,12 @@ a drop pastes their Mac paths, and spot uploads them over the attach's connectio
 and pastes their VM paths instead.
 This applies to a paste that consists only of existing absolute paths, inside bracketed paste, which every harness turns on.
 Uploads stay outside the worktree and are removed with the session.
+The other way, an agent runs `spot-send <path>...` on the VM (the guidance tells it to when you ask for a file on your Mac):
+each file, and each folder as a zip, goes to the session's outbox, and the attached terminal downloads it to
+`~/Downloads/spot/<repo>/<session>/`, removes it from the VM, and announces it in tmux and as a macOS notification.
+Files sent while no terminal is attached arrive at the next attach.
 opencode runs with `--standalone`, a server of its own per session instead of its shared background service.
-The harness gets its spot context in `SPOT_*` environment variables (repository, session, branch, VM, worktree, uploads,
+The harness gets its spot context in `SPOT_*` environment variables (repository, session, branch, VM, worktree, uploads, outbox,
 and Claude's and opencode's conversation ID), and the guidance tells it about `spot-info`:
 that command prints the current session and every session of the repository on the VM, earlier ones included,
 with the conversation IDs and transcript paths that find their work again.

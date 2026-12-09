@@ -134,6 +134,9 @@ You run on a GCP VM that spot manages, in a git worktree of your own session; th
   with their conversation IDs and transcripts: use it to find previous work. The `SPOT_*` environment variables hold the same.
 - When you exit, your commits reach the user'"'"'s Mac as the branch `spot/<session>`.
 - Files the user drops onto the terminal arrive under `$SPOT_UPLOADS`.
+- To give the user a file ("copy it to the host", "send it to my Mac"), run `spot-send <path>...`:
+  it copies each file, and each folder as a zip, to `~/Downloads/spot/<repo>/<session>/` on the user'"'"'s Mac.
+  Zip several files into one archive first when the user asks for one.
 - Other sessions share this VM and its ports. Before starting a server, check that its port is free (`ss -ltnp`),
   and pick another port if another session holds it; never stop another session'"'"'s processes.'
 for g in ~/.claude/CLAUDE.md ~/.codex/AGENTS.md ~/.gemini/GEMINI.md ~/.config/opencode/AGENTS.md; do
@@ -445,6 +448,33 @@ for name, s in sorted(sessions.items(), key=lambda kv: kv[1].get("time", "")):
 EOF
 chmod 755 /usr/local/bin/spot-info
 
+cat > /usr/local/bin/spot-send <<'EOF'
+#!/bin/bash
+# spot-send PATH...: copy files to the user's Mac. Each file, or folder as a
+# zip, goes to the session's outbox; the attached terminal downloads it to
+# ~/Downloads/spot/<repo>/<session>/ and removes it here.
+set -euo pipefail
+[ -n "${SPOT_OUTBOX:-}" ] || { echo "spot-send: run it inside a spot session (SPOT_OUTBOX is unset)" >&2; exit 2; }
+[ $# -gt 0 ] || { echo "usage: spot-send PATH..." >&2; exit 2; }
+mkdir -p "$SPOT_OUTBOX"
+for p in "$@"; do
+  p=${p%/}
+  name=$(basename -- "$p")
+  tmp="$SPOT_OUTBOX/.$name.$$"
+  if [ -d "$p" ]; then
+    name="$name.zip"
+    (cd -- "$(dirname -- "$p")" && python3 -m zipfile -c "$tmp" "$(basename -- "$p")")
+  elif [ -f "$p" ]; then
+    cp -- "$p" "$tmp"
+  else
+    echo "spot-send: $p is not a file or folder" >&2; exit 1
+  fi
+  mv -- "$tmp" "$SPOT_OUTBOX/$name"
+  echo "spot-send: $name goes to ~/Downloads/spot/$SPOT_REPO/$SPOT_SESSION/ on the Mac (now if a terminal is attached, else at the next attach)"
+done
+EOF
+chmod 755 /usr/local/bin/spot-send
+
 cat > /usr/local/bin/spot-exec <<'EOF'
 #!/bin/bash
 # spot-exec DIR CMD...: run CMD in DIR with the spot environment, marked as a
@@ -668,7 +698,7 @@ for state in /data/work/*/.spot/*.json; do
   done
   printf '{"event":"removed","time":"%s","session":"%s","by":"spot-gc"}\n' "$(date -u +%FT%TZ)" "$name" >> "$spotdir/history.jsonl"
   rm -f "$state" "$spotdir/$name".{exit,finishing,stopped}
-  rm -rf "$spotdir/uploads/$name"
+  rm -rf "$spotdir/uploads/$name" "$spotdir/outbox/$name"
   log "removed empty session $repo/$name"
 done
 # Only spot run's own slots, and only while no run holds the slot's lock.
