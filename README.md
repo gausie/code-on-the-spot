@@ -27,7 +27,9 @@ and it runs only while you use it.
 - Each agent session is a git worktree on the VM with the harness running in tmux.
   Your terminal is only a window into it.
 - A systemd timer on the VM powers it off after `idle_minutes` (20) without activity:
-  no running `spot run` job, no tmux output or keystrokes, and load below 1.5.
+  no running `spot run` job, no harness reporting that it works, no keystrokes, and load below 1.5.
+  A harness counts as working from its own status reports (the ones `spot-term` passes to iTerm2), including while a background task of it runs.
+  Its screen output does not count, since harnesses redraw while they wait; output of other programs in tmux does.
   As a safety net against anything that fakes activity, it also powers off `max_hours` (24) after the last keystroke,
   so unattended agents can work through the night.
 - Before every idle power-off, and hourly, `spot-prune` removes empty sessions and Go build cache, golangci-lint cache

@@ -156,6 +156,8 @@ cat > /usr/local/bin/spot-term <<'EOF'
 # notifications of OSC 9, 99 and 777 go out wrapped in tmux passthrough
 # (allow-passthrough on). tmux also answers terminal queries itself, so the
 # OSC 7501 support query is answered here, before tmux's device attributes.
+# The harness's last reported state goes to /run/spot/agents/<pane> for the
+# idle watchdog: a harness redraws its screen even while it waits.
 import errno, fcntl, os, pty, select, signal, struct, sys, termios, tty
 
 ESC = b"\x1b"
@@ -197,7 +199,7 @@ def dcs_end(buf, i):
     return -1
 
 
-def filter_out(buf, answer):
+def filter_out(buf, answer, report):
     """Returns what to write to tmux and what to keep for the next read."""
     out, i = bytearray(), 0
     while True:
@@ -225,6 +227,8 @@ def filter_out(buf, answer):
         if kind == ord("]") and body.startswith(QUERY):
             answer()
         elif kind == ord("]") and body.startswith(WRAP):
+            if body.startswith(b"7501;state="):
+                report(body[len(b"7501;state="):].split(b":")[0].rstrip(b"\x07\x1b\\"))
             out += wrap(seq)
         else:
             out += seq
@@ -253,8 +257,28 @@ def main():
         tty.setraw(0)
     pending = b""
 
+    pane = os.environ.get("TMUX_PANE", "").lstrip("%")
+    state_file = "/run/spot/agents/" + pane if pane.isdigit() else ""
+    reported = [False]
+
+    def report(state):
+        if not state_file:
+            return
+        reported[0] = True
+        try:
+            os.makedirs("/run/spot/agents", exist_ok=True)
+            with open(state_file + ".tmp", "wb") as f:
+                f.write(state + b"\n")
+            os.replace(state_file + ".tmp", state_file)
+        except OSError:
+            pass
+
     def answer():
         os.write(fd, ESC + b"]" + QUERY + ESC + b"\\")
+        # The harness reports its state from now on; until its first report
+        # it waits for input.
+        if not reported[0]:
+            report(b"idle")
 
     try:
         fds = [0, fd]
@@ -280,12 +304,17 @@ def main():
                     if pending:
                         os.write(1, pending)
                     break
-                out, pending = filter_out(pending + data, answer)
+                out, pending = filter_out(pending + data, answer, report)
                 if out:
                     os.write(1, out)
     finally:
         if old:
             termios.tcsetattr(0, termios.TCSADRAIN, old)
+        if state_file:
+            try:
+                os.remove(state_file)
+            except OSError:
+                pass
     while True:
         try:
             _, status = os.waitpid(pid, 0)
@@ -393,8 +422,9 @@ chmod 755 /usr/local/bin/spot-run
 cat > /usr/local/bin/spot-idle <<'EOF'
 #!/bin/bash
 # Powers the VM off (the instance becomes TERMINATED, disks stay) after
-# spot-idle-minutes without activity. Activity: a running spot-exec job,
-# tmux output or keystrokes, or load above 1.5.
+# spot-idle-minutes without activity. Activity: a running spot-exec job, a
+# harness reporting that it works, other tmux output, keystrokes, or load
+# above 1.5.
 md() { curl -fsS -H 'Metadata-Flavor: Google' "http://metadata.google.internal/computeMetadata/v1/$1" 2>/dev/null; }
 log() { echo "$(date -Is) $*" >> /data/spot-idle.log; }
 idle=$(md instance/attributes/spot-idle-minutes); idle=${idle:-20}
@@ -432,8 +462,19 @@ last_key=$(cat /run/spot/last-key 2>/dev/null || echo $((now - up)))
 # as activity too (the jobs directory changes with each).
 keep_max /run/spot/last-active "$(cat /run/spot/presence 2>/dev/null)"
 keep_max /run/spot/last-active "$(stat -c %Y /run/spot/jobs 2>/dev/null)"
-# tmux output or input counts as activity at the time it happened.
-keep_max /run/spot/last-active "$({ sudo -u spot tmux list-windows -a -F '#{window_activity}'; sudo -u spot tmux list-clients -F '#{client_activity}'; } 2>/dev/null | newest)"
+# A harness that reports its state (see spot-term) is active while working.
+# Its screen output does not count: it redraws even while it waits.
+agents=" "
+for f in /run/spot/agents/*; do
+  [ -f "$f" ] || continue
+  p=${f##*/}
+  if ! sudo -u spot tmux display-message -p -t "%$p" '' >/dev/null 2>&1; then rm -f "$f"; continue; fi
+  agents="$agents%$p "
+  [ -z "$reason" ] && [ "$(cat "$f")" = working ] && reason="agent in pane %$p working"
+done
+# Other panes' output and any input count as activity at the time it happened.
+keep_max /run/spot/last-active "$({ sudo -u spot tmux list-panes -a -F '#{pane_id} #{window_activity}' | while read -r p t; do
+  case "$agents" in *" $p "*) ;; *) echo "$t";; esac; done; sudo -u spot tmux list-clients -F '#{client_activity}'; } 2>/dev/null | newest)"
 load=$(cut -d' ' -f1 /proc/loadavg)
 [ -z "$reason" ] && awk "BEGIN{exit !($load > 1.5)}" && reason="load $load"
 # Safety net against anything that fakes activity forever: unattended work
