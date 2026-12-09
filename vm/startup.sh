@@ -84,6 +84,8 @@ EOF
 fi
 # Outside the install above, so a VM installed before opencode gets it too.
 [ -x /opt/node/bin/opencode ] || PATH=/opt/node/bin:$PATH npm install -g --prefix /opt/node @opencode/cli || echo "opencode install failed"
+# Codex and opencode update themselves with npm as spot; root's install would refuse them.
+chown -R spot:spot /opt/node
 
 # Images pasted with Ctrl-V: the harnesses read the X clipboard, so a
 # headless X server holds it, and an attached spot terminal puts the Mac

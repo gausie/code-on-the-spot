@@ -297,6 +297,7 @@ must allow keys for this project.
 
 6. `spot up` creates the data disk and the VM.
    The first boot installs Go, Node, Docker and the four harnesses (about 5 minutes).
+   The harnesses belong to the VM's `spot` user, so their own update prompts work.
 7. `spot login claude`, `spot login codex`, `spot login agy` and `spot login opencode` sign the harnesses in on the VM (once; the logins live on the boot disk).
 
 Changing the machine type of an existing VM: `spot down`, then
