@@ -23,9 +23,9 @@ Start from the Mac's log, then look at the VM the session runs on.
   `grep 'pid=<pid>'` follows one terminal; `msg="ssh attach"` and `msg="ssh over the attach"` hold ssh's own errors,
   `msg="port forward failed"` and `msg="port taken on the Mac"` explain missing ports,
   `msg="iap tunnel dropped, reconnecting"` shows network drops.
-- Two VMs: the shared one (`spot`) and the dedicated one (`spot-dedicated`).
-  Every command takes `--dedicated` to talk to the second, for example `spot status --dedicated` or `spot ssh --dedicated`.
-  `~/.config/spot/dedicated/<repo>/<session>` marks which sessions live there; each VM has its own `ssh_config*`.
+- The shared VM (`spot`) and one dedicated VM per `--dedicated` session (`spot-<id>`, IDs from `spot ls`).
+  Every other command takes `--dedicated <id>` to talk to one, for example `spot status --dedicated d1a2b3` or `spot ssh --dedicated d1a2b3`.
+  `~/.config/spot/dedicated/<repo>/<session>` holds the session's VM ID; each VM has its own `ssh_config*`.
 - `spot status` shows the VM, disk, running jobs and tmux sessions.
   `spot ssh tmux ls` lists the sessions; tmux session names are `<repo>-<session>`.
 - On the VM, per repository in `/data/work/<repo>/.spot/`: `<session>.json` (state), `history.jsonl` (starts and removals),
@@ -56,7 +56,7 @@ Start from the Mac's log, then look at the VM the session runs on.
 - `vm.go`, `gcp.go`: creating, starting and stopping the VM, SSH config, network and firewall checks.
 - `auth.go`, `iap.go`, `keychain_*.go`: the service account key, access tokens and the IAP tunnel.
 - `vm/startup.sh`: the VM's startup script (installs, `spot-term`, `spot-send`, `spot-info`, `spot-exec`, `spot-run`, `spot-idle`, `spot-gc`, `spot-prune`).
-- `dedicated.go`: the dedicated VM (`--dedicated`).
+- `dedicated.go`: dedicated VMs, one per `--dedicated` session.
 - `log.go`: the rolling log.
 - `budgetguard/`: the budget guard Cloud Run function, a module of its own.
 

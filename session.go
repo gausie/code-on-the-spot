@@ -165,6 +165,11 @@ func (a *App) startSession(ctx context.Context, harness, name string, args []str
 	if name == "" {
 		name = time.Now().Format("0102-150405")
 	}
+	if a.dedicated != "" {
+		if err := a.checkDedicatedName(r, name); err != nil {
+			return err
+		}
+	}
 	if err := a.ensureUp(ctx); err != nil {
 		return err
 	}
@@ -188,11 +193,6 @@ func (a *App) startSession(ctx context.Context, harness, name string, args []str
 // HEAD, starts the harness and attaches. An adoption also brings the working
 // tree's changes and the conversation, which the harness resumes.
 func (a *App) createSession(ctx context.Context, r repo, name string, s session, ad *adoption) error {
-	if a.dedicated {
-		if err := a.checkDedicatedFree(); err != nil {
-			return err
-		}
-	}
 	// Two terminals starting the same name: only one gets the claim, and the
 	// other must not replace its branch or worktree.
 	claim := shellQuote(r.startingPath(name))
@@ -258,7 +258,7 @@ git -C %[2]s worktree add -q %[3]s %[4]s`,
 		shellQuote(string(started)), shellQuote(r.historyPath()), claim)); err != nil {
 		return fmt.Errorf("save the session state on the VM: %w", err)
 	}
-	if a.dedicated {
+	if a.dedicated != "" {
 		a.markDedicated(r, name, true)
 	}
 	if err := a.launch(r, name, s, ad != nil); err != nil {
@@ -679,10 +679,11 @@ rm -rf %[13]s %[15]s`,
 	if _, err := a.remote(script); err != nil {
 		return fmt.Errorf("remove session %s: %w", name, err)
 	}
-	if a.dedicated {
-		a.markDedicated(r, name, false)
-	}
 	a.say("removed session %s", name)
+	if a.dedicated != "" {
+		// The VM was the session's own.
+		return a.deleteDedicated(context.Background())
+	}
 	return nil
 }
 

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -23,7 +24,7 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
   spot adopt [harness] [id] [name] [-- args]       move a Claude, Codex or opencode conversation and the working tree to a new session
   spot attach [name]                               reattach from any terminal; wakes the VM and resumes the conversation
   spot ls                                          sessions of the current repository: running, stopped or exited
-  spot rm <name>                                   discard a session's worktree and branch on the VM
+  spot rm <name>                                   discard a session's worktree and branch on the VM (and its dedicated VM)
   spot run [--] <cmd...>                           run a command on the VM against the current working tree
   spot open <vm-port> [local-port]                 forward a VM port to the Mac and open it in the browser
   spot up | status                                 start or inspect the VM
@@ -32,7 +33,9 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
   spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
   spot sync-config                                 copy the harnesses' settings, instructions and skills to the VM
   spot auth < key.json                             store the service account key in the login Keychain
-  --dedicated                                      on any command: use the dedicated VM, one session at a time
+  spot <harness>|shell|adopt --dedicated ...       start the session on a new VM of its own (for benchmarks)
+  spot <command> --dedicated <id>                  run the command on that dedicated VM (IDs from spot ls)
+  spot rm --dedicated <id>                         delete a dedicated VM, its disk and everything on it
 
 While attached, ports listening on the VM (1024-10000) are forwarded to the
 same localhost port on the Mac, and the Mac's cua-driver is available to the
@@ -51,8 +54,11 @@ type App struct {
 	// allowStart lets ensureUp start a stopped VM; a reconnect clears it
 	// until it knows the VM was preempted or the user asked.
 	allowStart bool
-	created    bool // ensureUp created the VM, which then gets the harness config
-	dedicated  bool // working on the dedicated VM (see dedicated.go)
+	created    bool   // ensureUp created the VM, which then gets the harness config
+	dedicated  string // the ID of the dedicated VM worked on (see dedicated.go)
+	// newDedicated lets ensureUp create the dedicated VM; a deleted one
+	// stays deleted.
+	newDedicated bool
 }
 
 func (a *App) say(format string, args ...any) {
@@ -102,7 +108,10 @@ func run(ctx context.Context, args []string) (int, error) {
 	}
 	setupLog(dir, args)
 	logger.Info("start", "args", args)
-	args, dedicated := cutDedicated(args)
+	args, dedicated, dedicatedID, err := cutDedicated(args)
+	if err != nil {
+		return 2, err
+	}
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
 		return 2, nil
@@ -132,7 +141,8 @@ func run(ctx context.Context, args []string) (int, error) {
 	}
 	a := &App{cfg: cfg, dir: dir, sshConfig: filepath.Join(dir, "ssh_config"), gce: gce, exe: exe, allowStart: true}
 	if dedicated {
-		a.useDedicated()
+		a.useDedicated(cmp.Or(dedicatedID, newDedicatedID()))
+		a.newDedicated = dedicatedID == ""
 	}
 	cmd, rest := args[0], args[1:]
 
@@ -180,8 +190,8 @@ func run(ctx context.Context, args []string) (int, error) {
 			if err := checkName(name); err != nil {
 				return 2, err
 			}
-			if a.isDedicated(r, name) {
-				a.useDedicated()
+			if id := a.dedicatedID(r, name); id != "" {
+				a.useDedicated(id)
 			}
 		}
 		if err := a.ensureUp(ctx); err != nil {
@@ -193,6 +203,8 @@ func run(ctx context.Context, args []string) (int, error) {
 			}
 		}
 		return 0, a.attachLoop(ctx, r, name)
+	case cmd == "rm" && len(rest) == 0 && a.dedicated != "":
+		return 0, a.deleteDedicated(ctx)
 	case cmd == "ls" || cmd == "rm" && len(rest) == 1:
 		if cmd == "rm" {
 			if err := checkName(rest[0]); err != nil {
@@ -203,20 +215,19 @@ func run(ctx context.Context, args []string) (int, error) {
 		if err != nil {
 			return 1, err
 		}
-		if cmd == "rm" && a.isDedicated(r, rest[0]) {
-			a.useDedicated()
+		if cmd == "rm" {
+			if id := a.dedicatedID(r, rest[0]); id != "" {
+				a.useDedicated(id)
+			}
 		}
 		if err := a.ensureUp(ctx); err != nil {
 			return 1, err
 		}
 		if cmd == "ls" {
-			err := a.listSessions(r)
-			if !a.dedicated {
-				for _, n := range a.dedicatedSessions(r) {
-					fmt.Printf("%-24s on the dedicated VM (spot ls --dedicated)\n", n)
-				}
+			if err := a.listSessions(r); err != nil || a.dedicated != "" {
+				return 0, err
 			}
-			return 0, err
+			return 0, a.listDedicated(ctx, r)
 		}
 		return 0, a.removeSession(r, rest[0], true, "")
 	case cmd == "run":
@@ -267,8 +278,12 @@ func run(ctx context.Context, args []string) (int, error) {
 		if err := a.ensureUp(ctx); err != nil {
 			return 1, err
 		}
-		flags := []string{"-t"}
-		ssh := a.ssh(flags, shellJoin(rest))
+		remote := shellJoin(rest)
+		if remote == "" && a.dedicated != "" {
+			// A dedicated VM holds one session: start in its worktree.
+			remote = `cd "$(tmux ls -F '#{session_path}' 2>/dev/null | head -n1)" 2>/dev/null; exec bash -l`
+		}
+		ssh := a.ssh([]string{"-t"}, remote)
 		ssh.Stdin, ssh.Stdout, ssh.Stderr = os.Stdin, os.Stdout, os.Stderr
 		return 0, ssh.Run()
 	case cmd == "login" && len(rest) == 1:

@@ -19,11 +19,12 @@ Each entry scores likelihood and impact from 1 to 10.
   When the group's leader exits within those 10 seconds, spot-exec ends and stops the watcher before the SIGKILL,
   so a descendant that ignored SIGTERM keeps running.
 
-### Only the Mac that started a dedicated session knows it is on the dedicated VM
-- Where: `dedicated.go` (`markDedicated`, `isDedicated`)
+### Only the Mac that started a dedicated session knows which VM it is on
+- Where: `dedicated.go` (`markDedicated`, `dedicatedID`)
 - Scores: likelihood 2, impact 3
 - The record lives in `~/.config/spot/dedicated/` on that Mac.
-  From another Mac, `spot attach <name>` looks on the shared VM and reports no such session; `spot attach --dedicated <name>` finds it.
+  From another Mac, `spot ls` shows the VM without its session, and `spot attach <name>` looks on the shared VM;
+  `spot attach <name> --dedicated <id>` finds it.
 
 ## Forwarding
 

@@ -48,7 +48,7 @@ spot shell [name] [-- args]                      new session like the above, wit
 spot adopt [harness] [id] [name] [-- args]       move a Claude, Codex or opencode conversation and the working tree to a new session
 spot attach [name]                               reattach from any terminal; wakes the VM and resumes the conversation
 spot ls                                          sessions of the current repository: running, stopped or exited
-spot rm <name>                                   discard a session's worktree and branch on the VM
+spot rm <name>                                   discard a session's worktree and branch on the VM (and its dedicated VM)
 spot run [--] <cmd...>                           run a command on the VM against the current working tree
 spot open <vm-port> [local-port]                 forward a VM port to the Mac and open it in the browser
 spot up | status                                 start or inspect the VM
@@ -57,7 +57,9 @@ spot ssh [cmd]                                   shell on the VM
 spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
 spot sync-config                                 copy the harnesses' settings, instructions and skills to the VM
 spot auth < key.json                             store the service account key in the login Keychain
---dedicated                                      on any command: use the dedicated VM, one session at a time
+spot <harness>|shell|adopt --dedicated ...       start the session on a new VM of its own (for benchmarks)
+spot <command> --dedicated <id>                  run the command on that dedicated VM (IDs from spot ls)
+spot rm --dedicated <id>                         delete a dedicated VM, its disk and everything on it
 ```
 
 ### Sessions
@@ -142,12 +144,25 @@ None of these storage layouts is a documented interface, so a harness update can
 ### Dedicated VM
 
 Benchmarks need CPUs no other session competes for.
-`--dedicated` on any command uses a second VM, `<name>-dedicated` with a data disk of its own,
-of the same machine type and with the same idle stop:
-`spot claude --dedicated bench` starts a session there, and `spot down --dedicated` stops it.
-It holds one session at a time; starting a second one is refused while the first runs.
+`spot claude --dedicated bench` (or any harness, `shell` or `adopt`) creates a new VM for that one session,
+`<name>-<id>` with a data disk of its own, of the same machine type and with the same idle stop.
+Every `--dedicated` start creates another one, so several can run side by side.
 Its first start installs the toolchains like the shared VM's and copies your harness configuration (see below),
-and the harnesses need signing in there once (`spot login claude --dedicated`).
+and the harnesses need signing in there (the harness asks in the session, or `spot login claude --dedicated <id>`).
+
+`spot ls` lists the dedicated VMs with their IDs, status and session:
+
+```
+bench                    running    dedicated VM d1a2b3: spot ssh --dedicated d1a2b3
+```
+
+Every other command takes `--dedicated <id>` to work on that VM:
+`spot ssh --dedicated d1a2b3` opens a shell in the session's worktree,
+and `spot status`, `down`, `run`, `open` and `login` work the same way.
+spot remembers which sessions are on which VM (`~/.config/spot/dedicated/`), so `spot attach bench` and `spot rm bench` need no flag.
+Removing the session, by `spot rm` or when the harness exits with everything committed, deletes its VM and data disk.
+`spot rm --dedicated <id>` deletes a VM whose session is gone, with everything on it.
+The VM is still a Spot VM on a shared host: it removes neighbours among your sessions, not Google's.
 
 ### Harness configuration
 
@@ -163,9 +178,6 @@ links that leave the home folder, and the settings that hold secrets or run Mac 
 `env`, `apiKeyHelper`, `hooks`, `statusLine`, plugins and the like.
 Codex's `config.toml` and opencode's `opencode.json` stay on the Mac; they hold MCP servers and provider settings for the Mac.
 Files the VM's own installs link into these folders (cua-driver's skill) stay as they are.
-spot remembers which sessions are on it (`~/.config/spot/dedicated/`), so `spot attach` and `spot rm` find them without the flag,
-and `spot ls` and `spot status` mention them.
-The VM is still a Spot VM on a shared host: it removes neighbours among your sessions, not Google's.
 
 ### spot run
 
@@ -246,13 +258,15 @@ must allow keys for this project.
    Each permission maps to a call spot makes: reading, creating, starting, resuming and stopping the VM,
    its metadata (SSH key, startup script), tags and labels, its guest attributes (host keys), removing a public IP,
    the data disk and its label, the default subnet, zone operations (waiting, finding a preemption),
-   the project's metadata (the budget flag), checking the NAT router and the firewall rule, and the IAP tunnel.
-   It cannot delete anything, change IAM or the network, or act as another service account
+   the project's metadata (the budget flag), checking the NAT router and the firewall rule, and the IAP tunnel,
+   and listing VMs (to find the dedicated ones).
+   A second role lets it delete VMs and disks, under a condition that allows only the dedicated VMs' names (`spot-dedicated*`).
+   It cannot delete the shared VM or its disk, change IAM or the network, or act as another service account
    (the VM runs without one).
 
    ```
    gcloud iam roles create spotCli --project=$P --title="spot CLI" --stage=GA --permissions=\
-   compute.instances.get,compute.instances.create,compute.instances.start,compute.instances.resume,\
+   compute.instances.get,compute.instances.list,compute.instances.create,compute.instances.start,compute.instances.resume,\
    compute.instances.stop,compute.instances.setMetadata,compute.instances.setTags,compute.instances.setLabels,\
    compute.instances.getGuestAttributes,compute.instances.deleteAccessConfig,compute.disks.get,compute.disks.create,\
    compute.disks.use,compute.disks.setLabels,compute.subnetworks.use,compute.zoneOperations.get,\
@@ -261,6 +275,11 @@ must allow keys for this project.
    gcloud iam service-accounts create spot-cli --display-name="spot CLI" --project=$P
    gcloud projects add-iam-policy-binding $P --role=projects/$P/roles/spotCli \
      --member=serviceAccount:spot-cli@$P.iam.gserviceaccount.com --condition=None
+   gcloud iam roles create spotCliDedicated --project=$P --title="spot CLI: delete dedicated VMs" --stage=GA \
+     --permissions=compute.instances.delete,compute.disks.delete
+   gcloud projects add-iam-policy-binding $P --role=projects/$P/roles/spotCliDedicated \
+     --member=serviceAccount:spot-cli@$P.iam.gserviceaccount.com \
+     --condition='title=dedicated VMs only,expression=resource.name.extract("/instances/{n}").startsWith("spot-dedicated") || resource.name.extract("/disks/{n}").startsWith("spot-dedicated")'
    ```
 
 4. Write `~/.config/spot/config.json` (the first `spot` command writes it with defaults and asks for `project`):
@@ -347,8 +366,8 @@ Every connection between the Mac and the VM is SSH inside Google's IAP TCP tunne
 IAP checks the `spot-cli` service account, SSH checks spot's key and the VM's pinned host key.
 Nothing on the VM is reachable from the internet.
 
-- Google Cloud: spot acts only as `spot-cli`, whose custom role allows the calls listed in the setup and nothing else:
-  no deleting, no IAM, no network or firewall changes, no acting as a service account.
+- Google Cloud: spot acts only as `spot-cli`, whose custom roles allow the calls listed in the setup and nothing else:
+  no deleting besides the dedicated VMs and their disks, no IAM, no network or firewall changes, no acting as a service account.
   Its key is a generic password (service `code-on-the-spot`, account the project id) in the login Keychain.
   spot stores it, so macOS lets only that `spot` binary read it without asking; reading it directly from any other program,
   `security` included, brings up a Keychain prompt. This does not protect against other code running as you that controls

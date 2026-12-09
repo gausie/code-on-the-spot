@@ -11,29 +11,54 @@ import (
 )
 
 func TestCutDedicated(t *testing.T) {
-	args, ok := cutDedicated([]string{"claude", "--dedicated", "bench"})
-	assert.Equal(t, []string{"claude", "bench"}, args)
-	assert.Equal(t, true, ok)
-
+	type cut struct {
+		Args      []string
+		Dedicated bool
+		ID        string
+		Err       string
+	}
+	do := func(args ...string) cut {
+		rest, ok, id, err := cutDedicated(args)
+		c := cut{Args: rest, Dedicated: ok, ID: id}
+		if err != nil {
+			c.Err = err.Error()
+		}
+		return c
+	}
+	// Starting a session: a new VM, so the next word is the session name.
+	assert.Equal(t, cut{Args: []string{"claude", "bench"}, Dedicated: true}, do("claude", "--dedicated", "bench"))
+	assert.Equal(t, cut{Args: []string{"adopt"}, Dedicated: true}, do("adopt", "--dedicated"))
+	// Any other command names an existing VM.
+	assert.Equal(t, cut{Args: []string{"ssh", "ls"}, Dedicated: true, ID: "d1a2b3"}, do("ssh", "--dedicated", "d1a2b3", "ls"))
+	assert.Equal(t, cut{Args: []string{"attach", "bench"}, Dedicated: true, ID: "d1a2b3"}, do("attach", "bench", "--dedicated", "d1a2b3"))
+	assert.Equal(t, cut{Err: "--dedicated needs the ID of a dedicated VM (spot ls lists them)"}, do("ssh", "--dedicated"))
+	assert.Equal(t, cut{Err: "--dedicated needs the ID of a dedicated VM (spot ls lists them)"}, do("ssh", "--dedicated", "--", "ls"))
+	assert.Equal(t, cut{Err: "put --dedicated after the command"}, do("--dedicated", "d1a2b3", "ssh"))
 	// After "--" it belongs to the harness.
-	args, ok = cutDedicated([]string{"claude", "bench", "--", "--dedicated"})
-	assert.Equal(t, []string{"claude", "bench", "--", "--dedicated"}, args)
-	assert.Equal(t, false, ok)
+	assert.Equal(t, cut{Args: []string{"claude", "bench", "--", "--dedicated"}}, do("claude", "bench", "--", "--dedicated"))
 }
 
 func TestDedicatedRecords(t *testing.T) {
 	a := &App{cfg: Config{Name: "spot"}, dir: t.TempDir()}
 	r := repo{name: "wunder"}
-	a.markDedicated(r, "bench", true)
-	assert.Equal(t, true, a.isDedicated(r, "bench"))
-	assert.Equal(t, []string{"bench"}, a.dedicatedSessions(r))
-	a.markDedicated(r, "bench", false)
-	assert.Equal(t, false, a.isDedicated(r, "bench"))
+	a.useDedicated("d1a2b3")
+	a.useDedicated("000000")
+	assert.Equal(t, "spot-dedicated-d1a2b3", a.cfg.Name)
+	assert.Equal(t, filepath.Join(a.dir, "ssh_config-d1a2b3"), a.sshConfig)
 
-	a.useDedicated()
-	a.useDedicated()
-	assert.Equal(t, "spot-dedicated", a.cfg.Name)
-	assert.Equal(t, filepath.Join(a.dir, "ssh_config-dedicated"), a.sshConfig)
+	a.markDedicated(r, "bench", true)
+	assert.Equal(t, "d1a2b3", a.dedicatedID(r, "bench"))
+	assert.Equal(t, "", a.dedicatedID(r, "other"))
+	assert.Equal(t, "session bench is on dedicated VM d1a2b3; spot attach bench resumes it, spot rm bench removes it",
+		a.checkDedicatedName(r, "bench").Error())
+	a.markDedicated(r, "bench", false)
+	assert.Equal(t, "", a.dedicatedID(r, "bench"))
+
+	// Older spot versions recorded sessions on their single dedicated VM empty.
+	require.NoError(t, os.WriteFile(a.dedicatedRecord(r, "old"), nil, 0o600))
+	assert.Equal(t, "dedicated", a.dedicatedID(r, "old"))
+	assert.Regexp(t, `^[0-9a-f]{6}$`, newDedicatedID())
+	assert.Equal(t, "spot-dedicated", dedicatedName("spot", "dedicated"))
 }
 
 func TestSessionEnv(t *testing.T) {

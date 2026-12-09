@@ -105,6 +105,11 @@ func (a *App) adopt(ctx context.Context, harness, id, name string, args []string
 	if name == "" {
 		name = time.Now().Format("0102-150405")
 	}
+	if a.dedicated != "" {
+		if err := a.checkDedicatedName(r, name); err != nil {
+			return err
+		}
+	}
 	if err := a.ensureUp(ctx); err != nil {
 		return err
 	}

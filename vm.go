@@ -136,6 +136,9 @@ func (a *App) ensureUp(ctx context.Context) error {
 		if !a.allowStart {
 			return errors.New("the VM was deleted")
 		}
+		if a.dedicated != "" && !a.newDedicated {
+			return fmt.Errorf("the dedicated VM %s does not exist (spot ls lists them)", a.dedicated)
+		}
 		a.say("creating %s (%s, spot) in %s; first boot installs toolchains, about 5 minutes", a.cfg.Name, a.cfg.Machine, a.cfg.Zone)
 		if err := a.createInstance(ctx); err != nil {
 			return fmt.Errorf("create instance: %w", err)
@@ -422,11 +425,13 @@ func (a *App) status(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !a.dedicated {
-		d := *a
-		d.useDedicated()
-		if di, err := d.instance(ctx); err == nil && di != nil {
-			fmt.Printf("%s: %s (spot status --dedicated)\n", di.Name, di.Status)
+	if a.dedicated == "" {
+		vms, err := a.dedicatedVMs(ctx)
+		if err != nil {
+			return err
+		}
+		for _, vm := range vms {
+			fmt.Printf("%s: %s (spot status --dedicated %s)\n", dedicatedName(a.cfg.Name, vm.id), vm.status, vm.id)
 		}
 	}
 	if inst == nil {

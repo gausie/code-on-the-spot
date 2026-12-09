@@ -1,53 +1,102 @@
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
 
-// The dedicated VM is a second VM, <name>-dedicated with a data disk of its
-// own, for work that must not share CPUs with other sessions (benchmarks).
-// It holds one session at a time and stops itself when idle, like the
-// shared VM. spot remembers which sessions live there, so spot attach and
-// spot rm find them without --dedicated.
+// A dedicated VM runs one session without neighbours (benchmarks). Every
+// session started with --dedicated gets a VM of its own, <name>-dedicated-<id>
+// with a data disk of its own (the prefix lets an IAM condition allow
+// deleting only these); removing the session deletes both. Commands on an
+// existing dedicated VM name it by the ID spot ls prints.
+// spot remembers which sessions live where, so spot attach and spot rm find
+// them without the flag.
 
 const dedicatedFlag = "--dedicated"
 
-// cutDedicated removes --dedicated from args before any "--".
-func cutDedicated(args []string) ([]string, bool) {
+// legacyDedicatedID names <name>-dedicated, the single dedicated VM older
+// spot versions created.
+const legacyDedicatedID = "dedicated"
+
+var validDedicatedID = regexp.MustCompile(`^[a-z0-9]{1,20}$`)
+
+// dedicatedName is the name of the dedicated VM with this ID.
+func dedicatedName(base, id string) string {
+	if id == legacyDedicatedID {
+		return base + "-dedicated"
+	}
+	return base + "-dedicated-" + id
+}
+
+// startsDedicated tells the commands for which --dedicated creates a new VM.
+func startsDedicated(cmd string) bool { return slices.Contains(harnesses, cmd) || cmd == "adopt" }
+
+// cutDedicated removes --dedicated from args before any "--", and for
+// commands on an existing VM the ID after it.
+func cutDedicated(args []string) (rest []string, dedicated bool, id string, err error) {
 	end := len(args)
 	if i := slices.Index(args, "--"); i >= 0 {
 		end = i
 	}
 	i := slices.Index(args[:end], dedicatedFlag)
 	if i < 0 {
-		return args, false
+		return args, false, "", nil
 	}
-	return slices.Delete(slices.Clone(args), i, i+1), true
+	if i == 0 {
+		return nil, false, "", errors.New("put --dedicated after the command")
+	}
+	rest = slices.Delete(slices.Clone(args), i, i+1)
+	if startsDedicated(rest[0]) {
+		return rest, true, "", nil
+	}
+	if i+1 >= end || !validDedicatedID.MatchString(args[i+1]) {
+		return nil, false, "", errors.New("--dedicated needs the ID of a dedicated VM (spot ls lists them)")
+	}
+	return slices.Delete(rest, i, i+1), true, args[i+1], nil
 }
 
-// useDedicated points the app at the dedicated VM.
-func (a *App) useDedicated() {
-	if a.dedicated {
+func newDedicatedID() string {
+	b := make([]byte, 3)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// useDedicated points the app at the dedicated VM with this ID.
+func (a *App) useDedicated(id string) {
+	if a.dedicated != "" {
 		return
 	}
-	a.dedicated = true
-	a.cfg.Name += "-dedicated"
-	a.sshConfig = filepath.Join(a.dir, "ssh_config-dedicated")
+	a.dedicated = id
+	a.cfg.Name = dedicatedName(a.cfg.Name, id)
+	a.sshConfig = filepath.Join(a.dir, "ssh_config-"+id)
 }
 
 func (a *App) dedicatedRecord(r repo, name string) string {
 	return filepath.Join(a.dir, "dedicated", r.name, name)
 }
 
-func (a *App) isDedicated(r repo, name string) bool {
-	_, err := os.Stat(a.dedicatedRecord(r, name))
-	return err == nil
+// dedicatedID returns the ID of the session's dedicated VM, or "".
+func (a *App) dedicatedID(r repo, name string) string {
+	data, err := os.ReadFile(a.dedicatedRecord(r, name))
+	if err != nil {
+		return ""
+	}
+	if id := strings.TrimSpace(string(data)); validDedicatedID.MatchString(id) {
+		return id
+	}
+	return legacyDedicatedID // older spot versions left the record empty
 }
 
+// markDedicated records the session on the current dedicated VM, or forgets it.
 func (a *App) markDedicated(r repo, name string, on bool) {
 	p := a.dedicatedRecord(r, name)
 	if !on {
@@ -55,30 +104,100 @@ func (a *App) markDedicated(r repo, name string, on bool) {
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err == nil {
-		_ = os.WriteFile(p, nil, 0o600)
+		_ = os.WriteFile(p, []byte(a.dedicated+"\n"), 0o600)
 	}
 }
 
-// dedicatedSessions lists the repository's sessions on the dedicated VM.
-func (a *App) dedicatedSessions(r repo) []string {
-	entries, _ := os.ReadDir(filepath.Join(a.dir, "dedicated", r.name))
-	var names []string
-	for _, e := range entries {
-		if validName.MatchString(e.Name()) {
-			names = append(names, e.Name())
+// checkDedicatedName refuses a new session under the name of one that
+// lives on a dedicated VM.
+func (a *App) checkDedicatedName(r repo, name string) error {
+	if id := a.dedicatedID(r, name); id != "" {
+		return fmt.Errorf("session %s is on dedicated VM %s; spot attach %s resumes it, spot rm %s removes it", name, id, name, name)
+	}
+	return nil
+}
+
+type dedicatedVM struct{ id, status string }
+
+// dedicatedVMs lists the project's dedicated VMs.
+func (a *App) dedicatedVMs(ctx context.Context) ([]dedicatedVM, error) {
+	list, err := a.gce.Instances.List(a.cfg.Project, a.cfg.Zone).Filter("labels.spot=vm").Context(ctx).Do()
+	if err != nil {
+		return nil, fmt.Errorf("list the dedicated VMs (spot's role needs compute.instances.list, see the README's Google Cloud setup): %w", err)
+	}
+	var vms []dedicatedVM
+	for _, inst := range list.Items {
+		if inst.Name == dedicatedName(a.cfg.Name, legacyDedicatedID) {
+			vms = append(vms, dedicatedVM{legacyDedicatedID, inst.Status})
+		} else if id, ok := strings.CutPrefix(inst.Name, a.cfg.Name+"-dedicated-"); ok && validDedicatedID.MatchString(id) {
+			vms = append(vms, dedicatedVM{id, inst.Status})
 		}
 	}
-	return names
+	return vms, nil
 }
 
-// checkDedicatedFree refuses a second session on the dedicated VM.
-func (a *App) checkDedicatedFree() error {
-	out, err := a.remote("tmux ls -F '#{session_name}' 2>/dev/null || true")
+// listDedicated prints the dedicated VMs, each with the session of r it
+// holds as far as this Mac knows.
+func (a *App) listDedicated(ctx context.Context, r repo) error {
+	sessions := map[string]string{}
+	entries, _ := os.ReadDir(filepath.Join(a.dir, "dedicated", r.name))
+	for _, e := range entries {
+		if validName.MatchString(e.Name()) {
+			sessions[a.dedicatedID(r, e.Name())] = e.Name()
+		}
+	}
+	vms, err := a.dedicatedVMs(ctx)
+	for _, vm := range vms {
+		s := sessions[vm.id]
+		if s == "" {
+			s = "(no session of " + r.name + " known here)"
+		}
+		fmt.Printf("%-24s %-10s dedicated VM %s: spot ssh --dedicated %s\n", s, strings.ToLower(vm.status), vm.id, vm.id)
+	}
+	return err
+}
+
+// deleteDedicated deletes the current dedicated VM and its data disk, and
+// forgets the sessions recorded on it.
+func (a *App) deleteDedicated(ctx context.Context) error {
+	inst, err := a.instance(ctx)
 	if err != nil {
 		return err
 	}
-	if busy := strings.Fields(out); len(busy) > 0 {
-		return fmt.Errorf("the dedicated VM is busy with %s; end it first (spot attach, or spot rm, from its repository)", strings.Join(busy, ", "))
+	if inst != nil {
+		if inst.Labels["spot"] != "vm" {
+			return fmt.Errorf("instance %s exists without the label spot=vm; it is not spot's VM", inst.Name)
+		}
+		op, err := a.gce.Instances.Delete(a.cfg.Project, a.cfg.Zone, inst.Name).Context(ctx).Do()
+		if err != nil {
+			return fmt.Errorf("delete %s (spot needs the role spotCliDedicated, see the README's Google Cloud setup): %w", inst.Name, err)
+		}
+		if err := a.waitZoneOp(ctx, op); err != nil {
+			return err
+		}
 	}
+	disk, err := a.gce.Disks.Get(a.cfg.Project, a.cfg.Zone, a.cfg.Name+dataDiskSuffix).Context(ctx).Do()
+	if err != nil && !isNotFound(err) {
+		return err
+	}
+	if err == nil {
+		if disk.Labels["spot"] != "data" {
+			return fmt.Errorf("disk %s exists without the label spot=data; it is not spot's disk", disk.Name)
+		}
+		op, err := a.gce.Disks.Delete(a.cfg.Project, a.cfg.Zone, disk.Name).Context(ctx).Do()
+		if err != nil {
+			return fmt.Errorf("delete %s (spot needs the role spotCliDedicated, see the README's Google Cloud setup): %w", disk.Name, err)
+		}
+		if err := a.waitZoneOp(ctx, op); err != nil {
+			return err
+		}
+	}
+	records, _ := filepath.Glob(filepath.Join(a.dir, "dedicated", "*", "*"))
+	for _, p := range records {
+		if a.dedicatedID(repo{name: filepath.Base(filepath.Dir(p))}, filepath.Base(p)) == a.dedicated {
+			_ = os.Remove(p)
+		}
+	}
+	a.say("deleted %s and its data disk", a.cfg.Name)
 	return nil
 }
