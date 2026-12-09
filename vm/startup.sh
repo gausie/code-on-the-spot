@@ -372,9 +372,13 @@ if __name__ == "__main__":
 EOF
 chmod 755 /usr/local/bin/spot-term
 # The status line shows the whole session name, and the pane title only
-# when a harness set one (it defaults to the host name).
+# when a harness set one (it defaults to the host name). The terminal tab
+# shows that title too, as it would locally, and the session name until the
+# harness sets one.
 cat > /etc/tmux.conf <<'EOF'
 set -g allow-passthrough on
+set -g set-titles on
+set -g set-titles-string '#{?#{==:#{pane_title},#{host}},#S,#T}'
 set -g status-left-length 40
 set -g status-right-length 60
 set -g status-right '#{?#{==:#{pane_title},#{host}},,"#{=40:pane_title}" }%H:%M'
