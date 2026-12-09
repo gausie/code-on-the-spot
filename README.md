@@ -81,6 +81,10 @@ The other way, an agent runs `spot-send <path>...` on the VM (the guidance tells
 each file, and each folder as a zip, goes to the session's outbox, and the attached terminal downloads it to
 `~/Downloads/spot/<repo>/<session>/`, removes it from the VM, and announces it in tmux and as a macOS notification.
 Files sent while no terminal is attached arrive at the next attach.
+Ctrl-V pastes an image from the Mac's clipboard, such as a screenshot taken with ⌃⇧⌘4:
+while a terminal is attached, spot copies each image put on the Mac's clipboard to the clipboard of a headless X server on the VM
+(`Xvfb :99`, `DISPLAY` set in every session), where Claude Code, Codex, agy and opencode all read it.
+Copying anything else on the Mac empties the VM's clipboard; text is never copied, the terminal pastes it.
 opencode runs with `--standalone`, a server of its own per session instead of its shared background service.
 The harness gets its spot context in `SPOT_*` environment variables (repository, session, branch, VM, worktree, uploads, outbox,
 and Claude's and opencode's conversation ID), and the guidance tells it about `spot-info`:
@@ -348,6 +352,7 @@ Accepted trade-offs:
 - The `spot` user has passwordless sudo and Docker access; the VM is a single-user machine and all sessions share one trust domain.
 - The GitHub token is exported as `GH_TOKEN` on the VM so agents can push and open pull requests;
   any code an agent runs there can read it. Use a fine-grained token if that is too broad.
+- While a terminal is attached, every image copied on the Mac reaches the VM's X clipboard, where anything running on the VM can read it.
 - Ports forwarded to the Mac are reachable by every account on the Mac (TCP loopback has no owner check); spot assumes a single-user Mac.
 - `.worktreeinclude` in the checked-out branch decides which ignored files are copied to the VM.
 - Toolchains and harnesses are installed from their latest releases on first boot, over HTTPS, without pinned digests.

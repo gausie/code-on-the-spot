@@ -85,6 +85,28 @@ fi
 # Outside the install above, so a VM installed before opencode gets it too.
 [ -x /opt/node/bin/opencode ] || PATH=/opt/node/bin:$PATH npm install -g --prefix /opt/node @opencode/cli || echo "opencode install failed"
 
+# Images pasted with Ctrl-V: the harnesses read the X clipboard, so a
+# headless X server holds it, and an attached spot terminal puts the Mac
+# clipboard's images there with xclip.
+if ! command -v Xvfb >/dev/null || ! command -v xclip >/dev/null; then
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get update -q
+  DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y -q --no-install-recommends xvfb xclip || echo "xvfb install failed"
+fi
+cat > /etc/systemd/system/spot-xvfb.service <<'EOF'
+[Unit]
+Description=Headless X server holding the clipboard for spot sessions
+
+[Service]
+User=spot
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1x1x24 -nolisten tcp
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable --now spot-xvfb.service || echo "spot-xvfb failed to start"
+
 # Remote forwards of the Mac's cua-driver socket replace a stale socket file.
 # Connections whose Mac side vanished (sleep, network loss) are dropped
 # after 45 seconds, and with them their forwards into the Mac.
@@ -157,6 +179,7 @@ export GOPATH=/data/cache/gopath GOMODCACHE=/data/cache/gomod GOCACHE=/data/cach
 # directory, so every worktree would compile and store the repository again.
 export GOFLAGS=-trimpath
 export GOLANGCI_LINT_CACHE=/data/cache/golangci-lint npm_config_cache=/data/cache/npm
+export DISPLAY=:99
 [ -r /run/spot/gh-token ] && export GH_TOKEN=$(cat /run/spot/gh-token)
 EOF
 
@@ -349,9 +372,13 @@ if __name__ == "__main__":
 EOF
 chmod 755 /usr/local/bin/spot-term
 # The status line shows the whole session name, and the pane title only
-# when a harness set one (it defaults to the host name).
+# when a harness set one (it defaults to the host name). The terminal tab
+# shows that title too, as it would locally, and the session name until the
+# harness sets one.
 cat > /etc/tmux.conf <<'EOF'
 set -g allow-passthrough on
+set -g set-titles on
+set -g set-titles-string '#{?#{==:#{pane_title},#{host}},#S,#T}'
 set -g status-left-length 40
 set -g status-right-length 60
 set -g status-right '#{?#{==:#{pane_title},#{host}},,"#{=40:pane_title}" }%H:%M'

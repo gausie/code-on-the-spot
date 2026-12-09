@@ -358,6 +358,7 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 			fwdCtx, stopForwarding := context.WithCancel(ctx)
 			go a.autoForward(fwdCtx, fwd.ctl, tmux)
 			go a.pollOutbox(fwdCtx, fwd.ctl, tmux, r, name)
+			go a.syncClipboard(fwdCtx, fwd.ctl)
 			// A closed terminal or SIGTERM cancels ctx; end the attach so the
 			// cleanup below still runs.
 			err = a.runAttach(ctx, attach, dropTarget{ctl: fwd.ctl, dir: r.uploadsDir(name), tmux: tmux})
