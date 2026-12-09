@@ -34,7 +34,8 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
 
 While attached, ports listening on the VM (1024-10000) are forwarded to the
 same localhost port on the Mac, and the Mac's cua-driver is available to the
-agent on the VM. The VM stops itself after idle_minutes without activity.
+agent on the VM. Images on the Mac's clipboard paste with Ctrl-V. The VM
+stops itself after idle_minutes without activity.
 Config: ~/.config/spot/config.json. Log: ~/.config/spot/log/spot.log.
 `
 
