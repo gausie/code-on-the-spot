@@ -88,7 +88,7 @@ while a terminal is attached, spot copies each image put on the Mac's clipboard 
 Copying anything else on the Mac empties the VM's clipboard; text is never copied, the terminal pastes it.
 opencode runs with `--standalone`, a server of its own per session instead of its shared background service.
 The harness gets its spot context in `SPOT_*` environment variables (repository, session, branch, VM, worktree, uploads, outbox,
-and Claude's and opencode's conversation ID), and the guidance tells it about `spot-info`:
+and the conversation ID when spot knows it: Claude's, opencode's and an adopted one's), and the guidance tells it about `spot-info`:
 that command prints the current session and every session of the repository on the VM, earlier ones included,
 with the conversation IDs and transcript paths that find their work again.
 It reads `/data/work/<repo>/.spot/history.jsonl`, where spot records each started and removed session.

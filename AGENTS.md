@@ -49,6 +49,7 @@ Start from the Mac's log, then look at the VM the session runs on.
   `conversations.go` knows where each harness keeps its conversations.
 - `drop.go`: the attach's terminal input, which uploads files dropped onto the terminal.
 - `outbox.go`: downloads what `spot-send` on the VM puts in the session's outbox.
+- `clipboard*.go`: copies images from the Mac's clipboard to the VM's X clipboard (`Xvfb :99`) while attached, for Ctrl-V.
 - `forward.go`: per-attach SSH master, port forwarding, `spot open`, the cua-driver socket.
 - `run.go`, `git.go`: `spot run` snapshots and the VM's git mirrors.
 - `vm.go`, `gcp.go`: creating, starting and stopping the VM, SSH config, network and firewall checks.

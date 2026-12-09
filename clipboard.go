@@ -36,8 +36,7 @@ func (a *App) syncClipboard(ctx context.Context, ctl string) {
 				args = "-selection clipboard"
 			}
 			// xclip forks to serve the selection until something else takes it.
-			cmd := a.ssh([]string{"-o", "ControlPath=" + ctl},
-				"DISPLAY="+vmDisplay+" xclip "+args+" -i >/dev/null 2>&1")
+			cmd := a.attached(ctl, "DISPLAY="+vmDisplay+" xclip "+args+" -i >/dev/null")
 			cmd.Stdin = bytes.NewReader(png)
 			_ = cmd.Run()
 		}
