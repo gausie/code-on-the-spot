@@ -59,6 +59,9 @@ type App struct {
 	// newDedicated lets ensureUp create the dedicated VM; a deleted one
 	// stays deleted.
 	newDedicated bool
+	// window is a harness and its arguments to open next to the session's
+	// own once attached.
+	window []string
 }
 
 func (a *App) say(format string, args ...any) {

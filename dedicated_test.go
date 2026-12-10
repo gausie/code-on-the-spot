@@ -61,14 +61,14 @@ func TestDedicatedRecords(t *testing.T) {
 	assert.Equal(t, "spot-dedicated", dedicatedName("spot", "dedicated"))
 }
 
-func TestSessionEnv(t *testing.T) {
+func TestSessionVars(t *testing.T) {
 	a := &App{cfg: Config{Name: "spot"}}
 	r := repo{name: "wunder"}
-	assert.Equal(t, "env SPOT_REPO=wunder SPOT_SESSION=fix SPOT_BRANCH=spot/fix SPOT_HARNESS=claude SPOT_VM=spot "+
-		"SPOT_WORKTREE=/data/work/wunder/fix SPOT_UPLOADS=/data/work/wunder/.spot/uploads/fix "+
-		"SPOT_OUTBOX=/data/work/wunder/.spot/outbox/fix "+
-		"SPOT_CONVERSATION_ID=0b0c9d3e-1111-4222-8333-444455556666",
-		a.sessionEnv(r, "fix", session{Harness: "claude", ID: "0b0c9d3e-1111-4222-8333-444455556666"}))
+	assert.Equal(t, []string{"SPOT_REPO=wunder", "SPOT_SESSION=fix", "SPOT_BRANCH=spot/fix", "SPOT_HARNESS=claude", "SPOT_VM=spot",
+		"SPOT_WORKTREE=/data/work/wunder/fix", "SPOT_UPLOADS=/data/work/wunder/.spot/uploads/fix",
+		"SPOT_OUTBOX=/data/work/wunder/.spot/outbox/fix",
+		"SPOT_CONVERSATION_ID=0b0c9d3e-1111-4222-8333-444455556666"},
+		a.sessionVars(r, "fix", session{Harness: "claude", ID: "0b0c9d3e-1111-4222-8333-444455556666"}))
 }
 
 func TestLineLog(t *testing.T) {

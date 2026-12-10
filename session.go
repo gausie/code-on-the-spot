@@ -169,6 +169,8 @@ func (a *App) startSession(ctx context.Context, harness, name string, args []str
 		if err := a.checkDedicatedName(r, name); err != nil {
 			return err
 		}
+	} else if id := a.dedicatedID(r, name); id != "" {
+		a.useDedicated(id)
 	}
 	if err := a.ensureUp(ctx); err != nil {
 		return err
@@ -176,7 +178,13 @@ func (a *App) startSession(ctx context.Context, harness, name string, args []str
 	if s, err := a.readSession(r, name); err != nil {
 		return err
 	} else if s != nil {
-		a.say("reusing session %s", name)
+		if harness == s.Harness && len(args) == 0 {
+			a.say("reusing session %s", name)
+		} else {
+			// Another harness in the same worktree, next to the session's own.
+			a.say("opening %s in a new window of session %s", harness, name)
+			a.window = append([]string{harness}, args...)
+		}
 		return a.attachLoop(ctx, r, name)
 	}
 	s := session{Harness: harness, Args: args}
@@ -284,9 +292,9 @@ func (r repo) finishingPath(name string) string {
 // reads: one JSON line per started and removed session.
 func (r repo) historyPath() string { return "/data/work/" + r.name + "/.spot/history.jsonl" }
 
-// sessionEnv is the env command that hands the harness its spot context,
-// which spot-info prints and the guidance points to.
-func (a *App) sessionEnv(r repo, name string, s session) string {
+// sessionVars hand the harness its spot context, which spot-info prints and
+// the guidance points to.
+func (a *App) sessionVars(r repo, name string, s session) []string {
 	vars := []string{
 		"SPOT_REPO=" + r.name,
 		"SPOT_SESSION=" + name,
@@ -300,7 +308,7 @@ func (a *App) sessionEnv(r repo, name string, s session) string {
 	if s.ID != "" {
 		vars = append(vars, "SPOT_CONVERSATION_ID="+s.ID)
 	}
-	return "env " + shellJoin(vars)
+	return vars
 }
 
 func (r repo) uploadsDir(name string) string {
@@ -318,16 +326,33 @@ func (r repo) stoppedPath(name string) string {
 	return "/data/work/" + r.name + "/.spot/" + name + ".stopped"
 }
 
+// openWindow runs a harness, or a shell, in a new window of the session's
+// tmux session, in its worktree (spot-harness on the VM).
+func (a *App) openWindow(r repo, name string, cmd []string) error {
+	_, err := a.remote(fmt.Sprintf("tmux new-window -t %s -c %s -n %s %s", shellQuote("="+r.tmuxName(name)+":"),
+		shellQuote(r.work(name)), shellQuote(cmd[0]), shellQuote(shellJoin(append([]string{"spot-harness"}, cmd...)))))
+	if err != nil {
+		return fmt.Errorf("open %s in session %s: %w", cmd[0], name, err)
+	}
+	return nil
+}
+
 // launch starts the harness in tmux. The exit marker is written only when
 // the harness quits by itself: a signal (VM shutdown, preemption) leaves
 // none, so the session is resumed instead of finished.
 func (a *App) launch(r repo, name string, s session, resume bool) error {
 	exit := shellQuote(r.exitPath(name))
 	// spot-term carries the harness's notifications through tmux to the Mac.
-	inner := a.sessionEnv(r, name, s) + " spot-term bash -c " + shellQuote(s.command(resume)) + "; rc=$?; [ $rc -lt 128 ] && echo $rc > " + exit
-	_, err := a.remote(fmt.Sprintf("rm -f %s; touch %s; tmux new-session -d -s %s -c %s %s",
-		exit, shellQuote(r.statePath(name)), shellQuote(r.tmuxName(name)), shellQuote(r.work(name)),
-		shellQuote("bash -lc "+shellQuote(inner))))
+	// The session's environment reaches the windows opened next to the
+	// harness too.
+	var env []string
+	for _, v := range a.sessionVars(r, name, s) {
+		env = append(env, "-e", shellQuote(v))
+	}
+	inner := "spot-term bash -c " + shellQuote(s.command(resume)) + "; rc=$?; [ $rc -lt 128 ] && echo $rc > " + exit
+	_, err := a.remote(fmt.Sprintf("rm -f %s; touch %s; tmux new-session -d -s %s -n %s %s -c %s %s",
+		exit, shellQuote(r.statePath(name)), shellQuote(r.tmuxName(name)), shellQuote(s.Harness), strings.Join(env, " "),
+		shellQuote(r.work(name)), shellQuote("bash -lc "+shellQuote(inner))))
 	return err
 }
 
@@ -361,6 +386,12 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 		}
 		if s == nil {
 			return nil // finished
+		}
+		if a.window != nil {
+			if err := a.openWindow(r, name, a.window); err != nil {
+				return err
+			}
+			a.window = nil
 		}
 		reconnecting, a.allowStart = false, true
 		attachedAt = time.Now()

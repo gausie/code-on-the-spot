@@ -69,6 +69,11 @@ adds a worktree in `/data/work/<repo>/<name>`, copies the git-ignored files list
 and attaches your terminal to the harness running in tmux.
 Session names are letters, digits, `-` and `_`; without one, spot uses the date and time.
 Detaching (`Ctrl-b d`) leaves the agent running.
+
+Other harnesses and shells can run next to the session's own, in the same worktree, as tmux windows:
+`Ctrl-b a` opens a menu (Claude, Codex, agy, opencode, shell), and `spot codex <name>` from the Mac does the same for an existing session of another harness.
+`Ctrl-b n` and `Ctrl-b p` switch windows, `Ctrl-b w` lists them; the status bar shows them all.
+The session ends when its last window closes; after the VM restarts, only the session's own harness comes back.
 Keys reach the harness as typed on the Mac: tmux passes modified keys such as Shift+Enter on as CSI u,
 and Escape goes through without tmux's usual half-second wait.
 Harnesses start in yolo mode, without permission prompts: the VM is their sandbox.

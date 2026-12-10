@@ -161,6 +161,8 @@ You run on a GCP VM that spot manages, in a git worktree of your own session; th
 - To give the user a file ("copy it to the host", "send it to my Mac"), run `spot-send <path>...`:
   it copies each file, and each folder as a zip, to `~/Downloads/spot/<repo>/<session>/` on the user'"'"'s Mac.
   Zip several files into one archive first when the user asks for one.
+- The user may run other harnesses or shells in this same worktree, in other tmux windows of the session:
+  expect changes you did not make, and do not revert them.
 - Other sessions share this VM and its ports. Before starting a server, check that its port is free (`ss -ltnp`),
   and pick another port if another session holds it; never stop another session'"'"'s processes.'
 for g in ~/.claude/CLAUDE.md ~/.codex/AGENTS.md ~/.gemini/GEMINI.md ~/.config/opencode/AGENTS.md; do
@@ -390,12 +392,39 @@ set -g allow-passthrough on
 set -s extended-keys always
 set -as terminal-features 'xterm*:extkeys'
 set -s escape-time 10
+# Prefix a: another harness or a shell in a new window, in the session's
+# worktree, next to the session's own (prefix n and p switch windows).
+bind-key a display-menu -T "open in this worktree" \
+  claude c "new-window -c '#{session_path}' -n claude 'spot-harness claude'" \
+  codex x "new-window -c '#{session_path}' -n codex 'spot-harness codex'" \
+  agy g "new-window -c '#{session_path}' -n agy 'spot-harness agy'" \
+  opencode o "new-window -c '#{session_path}' -n opencode 'spot-harness opencode'" \
+  shell s "new-window -c '#{session_path}' -n shell 'spot-harness shell'"
 set -g set-titles on
 set -g set-titles-string '#{?#{==:#{pane_title},#{host}},#S,#T}'
 set -g status-left-length 40
 set -g status-right-length 60
 set -g status-right '#{?#{==:#{pane_title},#{host}},,"#{=40:pane_title}" }%H:%M'
 EOF
+
+# spot-harness opens a harness in a window next to the session's own, with
+# the flags spot launches it with (yoloMode in session.go).
+cat > /usr/local/bin/spot-harness <<'EOF'
+#!/bin/bash -l
+# spot-harness claude|codex|agy|opencode|shell [ARGS...]: runs the harness
+# without permission prompts (the VM is the sandbox), or a shell.
+h=${1:?usage: spot-harness claude|codex|agy|opencode|shell [args...]}
+shift
+case $h in
+claude | agy) set -- "$h" --dangerously-skip-permissions "$@" ;;
+opencode) set -- opencode --standalone --dangerously-skip-permissions "$@" ;;
+codex) set -- codex --dangerously-bypass-approvals-and-sandbox "$@" ;;
+shell) set -- bash -l "$@" ;;
+*) echo "spot-harness: unknown harness $h" >&2; exit 2 ;;
+esac
+exec spot-term "$@"
+EOF
+chmod 755 /usr/local/bin/spot-harness
 
 cat > /usr/local/bin/spot-info <<'EOF'
 #!/usr/bin/python3
