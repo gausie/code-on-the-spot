@@ -71,7 +71,7 @@ Session names are letters, digits, `-` and `_`; without one, spot uses the date 
 Detaching (`Ctrl-b d`) leaves the agent running.
 
 Other harnesses and shells can run next to the session's own, in the same worktree, as tmux windows:
-`Ctrl-b a` opens a menu (Claude, Codex, agy, opencode, shell), and `spot codex <name>` from the Mac does the same for an existing session of another harness.
+`Ctrl-b`, then `a` (or `Ctrl-a`), opens a menu (Claude, Codex, agy, opencode, shell; the status bar reminds of it), and `spot codex <name>` from the Mac does the same for an existing session of another harness.
 `Ctrl-b n` and `Ctrl-b p` switch windows, `Ctrl-b w` lists them; the status bar shows them all.
 The session ends when its last window closes; after the VM restarts, only the session's own harness comes back.
 Keys reach the harness as typed on the Mac: tmux passes modified keys such as Shift+Enter on as CSI u,

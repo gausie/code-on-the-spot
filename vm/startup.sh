@@ -394,17 +394,23 @@ set -as terminal-features 'xterm*:extkeys'
 set -s escape-time 10
 # Prefix a: another harness or a shell in a new window, in the session's
 # worktree, next to the session's own (prefix n and p switch windows).
-bind-key a display-menu -T "open in this worktree" \
+# Prefix C-a too, for Ctrl held down through both keys. The menu is a file
+# of its own so both keys share it.
+bind-key a source-file /etc/tmux-spot-menu.conf
+bind-key C-a source-file /etc/tmux-spot-menu.conf
+set -g set-titles on
+set -g set-titles-string '#{?#{==:#{pane_title},#{host}},#S,#T}'
+set -g status-left-length 40
+set -g status-right-length 60
+set -g status-right '#{?#{==:#{pane_title},#{host}},,"#{=40:pane_title}" }C-b a: open agent  %H:%M'
+EOF
+cat > /etc/tmux-spot-menu.conf <<'EOF'
+display-menu -x C -y C -T "open in this worktree" \
   claude c "new-window -c '#{session_path}' -n claude 'spot-harness claude'" \
   codex x "new-window -c '#{session_path}' -n codex 'spot-harness codex'" \
   agy g "new-window -c '#{session_path}' -n agy 'spot-harness agy'" \
   opencode o "new-window -c '#{session_path}' -n opencode 'spot-harness opencode'" \
   shell s "new-window -c '#{session_path}' -n shell 'spot-harness shell'"
-set -g set-titles on
-set -g set-titles-string '#{?#{==:#{pane_title},#{host}},#S,#T}'
-set -g status-left-length 40
-set -g status-right-length 60
-set -g status-right '#{?#{==:#{pane_title},#{host}},,"#{=40:pane_title}" }%H:%M'
 EOF
 
 # spot-harness opens a harness in a window next to the session's own, with
