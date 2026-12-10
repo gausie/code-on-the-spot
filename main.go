@@ -22,7 +22,10 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
   spot claude|codex|agy|opencode [name] [-- args]  new session: worktree on the VM from HEAD, harness in tmux
   spot shell [name] [-- args]                      new session like the above, with a bash shell instead of a harness
   spot adopt [harness] [id] [name] [-- args]       move a Claude, Codex or opencode conversation and the working tree to a new session
-  spot attach [name]                               reattach from any terminal; wakes the VM and resumes the conversation
+  spot claude|codex|agy|opencode|shell <session>   on an existing session: another harness next to its own, same worktree
+  spot attach [name] [harness]                     reattach from any terminal; wakes the VM and resumes the conversation
+  spot close <name> <harness>                      end a harness that runs next to the session's own
+  spot pick                                        ask what to run in this terminal (the command of spot's iTerm profile)
   spot ls                                          sessions of the current repository: running, stopped or exited
   spot rm <name>                                   discard a session's worktree and branch on the VM (and its dedicated VM)
   spot run [--] <cmd...>                           run a command on the VM against the current working tree
@@ -59,9 +62,14 @@ type App struct {
 	// newDedicated lets ensureUp create the dedicated VM; a deleted one
 	// stays deleted.
 	newDedicated bool
-	// window is a harness and its arguments to open next to the session's
-	// own once attached.
-	window []string
+	// newHelper is a harness and its arguments to start next to the
+	// session's own once attached; helper is the one attached to
+	// (helpers.go). another starts a helper even for the session's own
+	// harness (spot pick).
+	newHelper  []string
+	helper     string
+	another    bool
+	itermReady bool // spot's iTerm profile is written (iterm.go)
 }
 
 func (a *App) say(format string, args ...any) {
@@ -111,6 +119,9 @@ func run(ctx context.Context, args []string) (int, error) {
 	}
 	setupLog(dir, args)
 	logger.Info("start", "args", args)
+	if len(args) == 1 && args[0] == "pick" {
+		return runPick(ctx, dir)
+	}
 	args, dedicated, dedicatedID, err := cutDedicated(args)
 	if err != nil {
 		return 2, err
@@ -142,7 +153,8 @@ func run(ctx context.Context, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	a := &App{cfg: cfg, dir: dir, sshConfig: filepath.Join(dir, "ssh_config"), gce: gce, exe: exe, allowStart: true}
+	a := &App{cfg: cfg, dir: dir, sshConfig: filepath.Join(dir, "ssh_config"), gce: gce, exe: exe, allowStart: true,
+		another: ctx.Value(anotherKey{}) != nil}
 	if dedicated {
 		a.useDedicated(cmp.Or(dedicatedID, newDedicatedID()))
 		a.newDedicated = dedicatedID == ""
@@ -182,13 +194,28 @@ func run(ctx context.Context, args []string) (int, error) {
 			rest = rest[1:]
 		}
 		return 0, a.adopt(ctx, harness, id, name, rest)
-	case cmd == "attach" && len(rest) <= 1:
+	case cmd == "close" && len(rest) == 2:
+		if err := checkName(rest[0]); err != nil {
+			return 2, err
+		}
+		r, err := currentRepo()
+		if err != nil {
+			return 1, err
+		}
+		if id := a.dedicatedID(r, rest[0]); id != "" {
+			a.useDedicated(id)
+		}
+		if err := a.ensureUp(ctx); err != nil {
+			return 1, err
+		}
+		return 0, a.closeHelper(r, rest[0], rest[1])
+	case cmd == "attach" && len(rest) <= 2:
 		r, err := currentRepo()
 		if err != nil {
 			return 1, err
 		}
 		name := ""
-		if len(rest) == 1 {
+		if len(rest) >= 1 {
 			name = rest[0]
 			if err := checkName(name); err != nil {
 				return 2, err
@@ -202,6 +229,11 @@ func run(ctx context.Context, args []string) (int, error) {
 		}
 		if name == "" {
 			if name, err = a.pickSession(r); err != nil {
+				return 1, err
+			}
+		}
+		if len(rest) == 2 {
+			if err := a.chooseHelper(r, name, rest[1]); err != nil {
 				return 1, err
 			}
 		}

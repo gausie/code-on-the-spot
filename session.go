@@ -178,12 +178,11 @@ func (a *App) startSession(ctx context.Context, harness, name string, args []str
 	if s, err := a.readSession(r, name); err != nil {
 		return err
 	} else if s != nil {
-		if harness == s.Harness && len(args) == 0 {
+		if harness == s.Harness && len(args) == 0 && !a.another {
 			a.say("reusing session %s", name)
 		} else {
 			// Another harness in the same worktree, next to the session's own.
-			a.say("opening %s in a new window of session %s", harness, name)
-			a.window = append([]string{harness}, args...)
+			a.newHelper = append([]string{harness}, args...)
 		}
 		return a.attachLoop(ctx, r, name)
 	}
@@ -326,17 +325,6 @@ func (r repo) stoppedPath(name string) string {
 	return "/data/work/" + r.name + "/.spot/" + name + ".stopped"
 }
 
-// openWindow runs a harness, or a shell, in a new window of the session's
-// tmux session, in its worktree (spot-harness on the VM).
-func (a *App) openWindow(r repo, name string, cmd []string) error {
-	_, err := a.remote(fmt.Sprintf("tmux new-window -t %s -c %s -n %s %s", shellQuote("="+r.tmuxName(name)+":"),
-		shellQuote(r.work(name)), shellQuote(cmd[0]), shellQuote(shellJoin(append([]string{"spot-harness"}, cmd...)))))
-	if err != nil {
-		return fmt.Errorf("open %s in session %s: %w", cmd[0], name, err)
-	}
-	return nil
-}
-
 // launch starts the harness in tmux. The exit marker is written only when
 // the harness quits by itself: a signal (VM shutdown, preemption) leaves
 // none, so the session is resumed instead of finished.
@@ -360,10 +348,10 @@ func (a *App) launch(r repo, name string, s session, resume bool) error {
 // a dropped connection (network loss, laptop sleep) reconnects by itself,
 // and a preempted VM is restarted and the conversation resumed. Only a VM
 // the idle watchdog stopped waits for Enter, so an open terminal does not
-// undo the idle stop. Detaching (Ctrl-b d) leaves the session running;
-// when the harness exits, the session is finished.
+// undo the idle stop. Detaching (Ctrl-] d, or closing the terminal) leaves
+// the session running; when the harness exits, the session is finished.
+// With a.helper set it attaches to that helper instead (helpers.go).
 func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
-	tmux := r.tmuxTarget(name)
 	reconnecting, failures := false, 0
 	attachedAt := time.Now()
 	for {
@@ -387,12 +375,15 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 		if s == nil {
 			return nil // finished
 		}
-		if a.window != nil {
-			if err := a.openWindow(r, name, a.window); err != nil {
+		if a.newHelper != nil {
+			label, err := a.startHelper(r, name, *s, "", a.newHelper)
+			if err != nil {
 				return err
 			}
-			a.window = nil
+			a.helper, a.newHelper = label, nil
+			a.say("%s runs next to %s in session %s; spot attach %s %s comes back to it", label, s.Harness, name, name, label)
 		}
+		tmux := a.target(r, name)
 		reconnecting, a.allowStart = false, true
 		attachedAt = time.Now()
 		fwd, err := a.startForwarding()
@@ -419,7 +410,9 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 			go a.syncClipboard(fwdCtx, fwd.ctl)
 			// A closed terminal or SIGTERM cancels ctx; end the attach so the
 			// cleanup below still runs.
+			restoreProfile := a.itermAttach(r, name)
 			err = a.runAttach(ctx, attach, dropTarget{ctl: fwd.ctl, dir: r.uploadsDir(name), tmux: tmux})
+			restoreProfile()
 			stopForwarding()
 			logger.Info("attach ended", "session", name, "err", err)
 			if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 255 {
@@ -435,7 +428,13 @@ func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
 			// Revoke the agent's access to this Mac at once; the VM side of
 			// the closed connection can linger until sshd's keepalive drops it.
 			_ = a.ssh(nil, fwd.cleanup()).Run()
+			if a.helper != "" {
+				return a.helperDetached(r, name, *s, err, ctx.Err() != nil)
+			}
 			switch a.sessionState(r, name) {
+			case "helpers":
+				a.say("%s exited; the session finishes when the harnesses next to it quit too (spot ls lists them)", s.Harness)
+				return nil
 			case "running":
 				if err != nil && ctx.Err() == nil {
 					return fmt.Errorf("attach: %w", err)
@@ -476,7 +475,29 @@ func (a *App) prepareAttach(ctx context.Context, r repo, name string) (*session,
 	if s == nil {
 		return nil, fmt.Errorf("no session %s for %s", name, r.name)
 	}
+	if a.helper != "" {
+		labels, err := a.helpers(r, name)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(labels, a.helper) {
+			// Gone with a stopped VM: a new conversation in its place.
+			a.say("starting %s again", a.helper)
+			if _, err := a.startHelper(r, name, *s, a.helper, []string{helperHarness(a.helper)}); err != nil {
+				return nil, err
+			}
+		}
+		return s, nil
+	}
 	switch a.sessionState(r, name) {
+	case "helpers":
+		// The session's own harness has quit; another one still runs.
+		labels, err := a.helpers(r, name)
+		if err != nil || len(labels) == 0 {
+			return nil, fmt.Errorf("session %s: %s exited and nothing else runs (%v)", name, s.Harness, err)
+		}
+		a.helper = labels[0]
+		a.say("%s has exited; attaching to %s", s.Harness, a.helper)
 	case "exited":
 		return nil, a.finish(r, name, *s)
 	case "gone", "ended":
@@ -494,12 +515,14 @@ func (a *App) prepareAttach(ctx context.Context, r repo, name string) (*session,
 // itself), gone (killed with the VM, resumable) or "" when unreachable.
 func (a *App) sessionState(r repo, name string) string {
 	out, err := a.remote(fmt.Sprintf(`if tmux has-session -t %[1]s 2>/dev/null; then echo running
+elif tmux ls -F '#{session_name}' 2>/dev/null | grep -q %[5]s; then echo helpers
 elif [ -e %[2]s ] || [ -n "$(find %[3]s -mmin +10 2>/dev/null)" ]; then echo exited
 elif [ -e %[3]s ]; then echo finishing
 elif [ ! -e %[4]s ]; then echo removed
 elif [ -e /run/spot/ready ]; then echo ended
 else echo gone; fi`,
-		r.tmuxTarget(name), shellQuote(r.exitPath(name)), shellQuote(r.finishingPath(name)), shellQuote(r.statePath(name))))
+		r.tmuxTarget(name), shellQuote(r.exitPath(name)), shellQuote(r.finishingPath(name)), shellQuote(r.statePath(name)),
+		shellQuote("^"+r.helperPrefix(name))))
 	if err != nil {
 		return ""
 	}
@@ -696,6 +719,7 @@ func (a *App) removeSession(r repo, name string, force bool, guard string) error
 	script := fmt.Sprintf(`set -e
 %[11]s || { echo "spot: another terminal took over session %[12]s" >&2; exit 3; }
 tmux kill-session -t %[1]s 2>/dev/null || true
+tmux ls -F '#{session_name}' 2>/dev/null | grep %[16]s | while read -r h; do tmux kill-session -t "=$h"; done
 head=$(git -C %[2]s rev-parse -q --verify refs/heads/%[7]s || true)
 if [ -d %[3]s ]; then git -C %[2]s worktree remove %[6]s%[3]s; fi
 git -C %[2]s worktree prune
@@ -706,7 +730,8 @@ printf '{"event":"removed","time":"%%s","session":"%[12]s","head":"%%s"}\n' "$(d
 rm -f %[4]s %[5]s %[9]s %[10]s
 rm -rf %[13]s %[15]s`,
 		r.tmuxTarget(name), shellQuote(r.mirror()), shellQuote(r.work(name)), shellQuote(r.statePath(name)), shellQuote(r.exitPath(name)), flag,
-		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"), shellQuote(r.finishingPath(name)), shellQuote(r.stoppedPath(name)), guard, name, shellQuote(r.uploadsDir(name)), shellQuote(r.historyPath()), shellQuote(r.outboxDir(name)))
+		shellQuote("spot/"+name), shellQuote("spot/"+name+"-head"), shellQuote(r.finishingPath(name)), shellQuote(r.stoppedPath(name)), guard, name, shellQuote(r.uploadsDir(name)), shellQuote(r.historyPath()), shellQuote(r.outboxDir(name)),
+		shellQuote("^"+r.helperPrefix(name)))
 	if _, err := a.remote(script); err != nil {
 		return fmt.Errorf("remove session %s: %w", name, err)
 	}
@@ -718,7 +743,10 @@ rm -rf %[13]s %[15]s`,
 	return nil
 }
 
-type sessionInfo struct{ name, status, harness, lastUsed string }
+type sessionInfo struct {
+	name, status, harness, lastUsed string
+	helpers                         []string
+}
 
 // sessions lists the repository's sessions on the VM: running (harness in
 // tmux), stopped (resumable) or exited (harness quit, result not fetched).
@@ -726,13 +754,14 @@ func (a *App) sessions(r repo) ([]sessionInfo, error) {
 	out, err := a.remote(fmt.Sprintf(`cd %s 2>/dev/null || exit 0
 for f in $(ls -t *.json 2>/dev/null); do n=${f%%.json}
   t=$(printf %%s %s-"$n" | tr -c 'A-Za-z0-9_-' _)
-  if tmux has-session -t "=$t" 2>/dev/null; then st=running; elif [ -e "$n.exit" ]; then st=exited; else st=stopped; fi
-  echo "$n $st $(jq -r .harness "$f") $(date -u -r "$f" +%%Y-%%m-%%dT%%H:%%MZ)"
+  hs=$(tmux ls -F '#{session_name}' 2>/dev/null | sed -n "s/^$t~//p" | tr '\n' ,)
+  if tmux has-session -t "=$t" 2>/dev/null || [ -n "$hs" ]; then st=running; elif [ -e "$n.exit" ]; then st=exited; else st=stopped; fi
+  echo "$n $st $(jq -r .harness "$f") $(date -u -r "$f" +%%Y-%%m-%%dT%%H:%%MZ) ${hs:-,}"
 done`, shellQuote("/data/work/"+r.name+"/.spot"), shellQuote(r.name)))
 	var list []sessionInfo
 	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
-		if f := strings.Fields(line); len(f) == 4 {
-			list = append(list, sessionInfo{f[0], f[1], f[2], f[3]})
+		if f := strings.Fields(line); len(f) == 5 {
+			list = append(list, sessionInfo{f[0], f[1], f[2], f[3], parseHelpers(strings.ReplaceAll(f[4], ",", " "))})
 		}
 	}
 	return list, err
@@ -741,7 +770,7 @@ done`, shellQuote("/data/work/"+r.name+"/.spot"), shellQuote(r.name)))
 func (a *App) listSessions(r repo) error {
 	list, err := a.sessions(r)
 	for _, s := range list {
-		fmt.Printf("%-24s %-8s %-7s last used %s\n", s.name, s.status, s.harness, s.lastUsed)
+		fmt.Printf("%-24s %-8s %-7s last used %s\n", s.name, s.status, strings.Join(append([]string{s.harness}, s.helpers...), ", "), s.lastUsed)
 	}
 	if len(list) == 0 && err == nil {
 		fmt.Println("no sessions")

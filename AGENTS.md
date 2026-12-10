@@ -27,7 +27,7 @@ Start from the Mac's log, then look at the VM the session runs on.
   Every other command takes `--dedicated <id>` to talk to one, for example `spot status --dedicated d1a2b3` or `spot ssh --dedicated d1a2b3`.
   `~/.config/spot/dedicated/<repo>/<session>` holds the session's VM ID; each VM has its own `ssh_config*`.
 - `spot status` shows the VM, disk, running jobs and tmux sessions.
-  `spot ssh tmux ls` lists the sessions; tmux session names are `<repo>-<session>`.
+  `spot ssh tmux ls` lists the sessions; tmux session names are `<repo>-<session>`, and `<repo>-<session>~<harness>-<n>` for harnesses next to its own.
 - On the VM, per repository in `/data/work/<repo>/.spot/`: `<session>.json` (state), `history.jsonl` (starts and removals),
   `.exit`, `.finishing` and `.stopped` markers, `uploads/` and `outbox/`.
   `msg="outbox download"` in the Mac's log records each file that arrived.
@@ -57,6 +57,8 @@ Start from the Mac's log, then look at the VM the session runs on.
 - `auth.go`, `iap.go`, `keychain_*.go`: the service account key, access tokens and the IAP tunnel.
 - `vm/startup.sh`: the VM's startup script (installs, `spot-term`, `spot-send`, `spot-info`, `spot-exec`, `spot-run`, `spot-idle`, `spot-gc`, `spot-prune`).
 - `dedicated.go`: dedicated VMs, one per `--dedicated` session.
+- `helpers.go`: harnesses next to a session's own, each its own tmux session `<repo>-<name>~<harness>-<n>`.
+- `iterm.go`: spot's iTerm2 Dynamic Profile (`⌘D`, `⌘⇧D`, `⌘T` open `spot pick`) and the pane records in `~/.config/spot/iterm/`.
 - `log.go`: the rolling log.
 - `budgetguard/`: the budget guard Cloud Run function, a module of its own.
 

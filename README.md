@@ -46,7 +46,10 @@ and it runs only while you use it.
 spot claude|codex|agy|opencode [name] [-- args]  new session: worktree on the VM from HEAD, harness in tmux
 spot shell [name] [-- args]                      new session like the above, with a bash shell instead of a harness
 spot adopt [harness] [id] [name] [-- args]       move a Claude, Codex or opencode conversation and the working tree to a new session
-spot attach [name]                               reattach from any terminal; wakes the VM and resumes the conversation
+spot claude|codex|agy|opencode|shell <session>   on an existing session: another harness next to its own, same worktree
+spot attach [name] [harness]                     reattach from any terminal; wakes the VM and resumes the conversation
+spot close <name> <harness>                      end a harness that runs next to the session's own
+spot pick                                        ask what to run in this terminal (the command of spot's iTerm profile)
 spot ls                                          sessions of the current repository: running, stopped or exited
 spot rm <name>                                   discard a session's worktree and branch on the VM (and its dedicated VM)
 spot run [--] <cmd...>                           run a command on the VM against the current working tree
@@ -68,12 +71,23 @@ spot rm --dedicated <id>                         delete a dedicated VM, its disk
 adds a worktree in `/data/work/<repo>/<name>`, copies the git-ignored files listed in `.worktreeinclude` (such as `.env`),
 and attaches your terminal to the harness running in tmux.
 Session names are letters, digits, `-` and `_`; without one, spot uses the date and time.
-Detaching (`Ctrl-b d`) leaves the agent running.
+Closing the terminal, or `Ctrl-] d`, detaches and leaves the agent running.
+The tmux key is `Ctrl-]`, so `Ctrl-b` reaches Claude Code.
 
-Other harnesses and shells can run next to the session's own, in the same worktree, as tmux windows:
-`Ctrl-b`, then `a` (or `Ctrl-a`), opens a menu (Claude, Codex, agy, opencode, shell; the status bar reminds of it), and `spot codex <name>` from the Mac does the same for an existing session of another harness.
-`Ctrl-b n` and `Ctrl-b p` switch windows, `Ctrl-b w` lists them; the status bar shows them all.
-The session ends when its last window closes; after the VM restarts, only the session's own harness comes back.
+### Several harnesses in one session
+
+More harnesses and shells can run next to the session's own, in the same worktree, each in a terminal of its own:
+`spot codex bench` in another terminal tab starts Codex in session `bench` (any harness, or `shell`).
+`spot ls` lists them (`bench  running  claude, codex-1`), `spot attach bench codex` comes back to one,
+and `spot close bench codex` ends it; closing its terminal only detaches.
+The session finishes when the last of them quits.
+After the VM restarts, the session's own harness resumes its conversation, and the others start new ones when reattached.
+
+In iTerm2 this is built in.
+While attached, a spot pane uses spot's iTerm profile `spot` (your profile with three more keys), which spot adds as a Dynamic Profile on the first attach:
+`⌘D` splits the pane to the right, `⌘⇧D` splits it below and `⌘T` opens a tab.
+The new pane asks what to run there (Claude, Codex, agy, opencode, a shell, or a new session) and attaches to the same session.
+In other panes these keys keep their usual meaning; after detaching, the pane goes back to its own profile.
 Keys reach the harness as typed on the Mac: tmux passes modified keys such as Shift+Enter on as CSI u,
 and Escape goes through without tmux's usual half-second wait.
 Harnesses start in yolo mode, without permission prompts: the VM is their sandbox.

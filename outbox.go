@@ -60,8 +60,15 @@ func (a *App) pollOutbox(ctx context.Context, ctl, tmuxTarget string, r repo, na
 			if !outboxName(f) {
 				continue
 			}
-			p, err := a.fetchOutbox(ctl, box+"/"+f, dest, f)
+			// Every terminal of the session polls: the one whose rename wins
+			// downloads the file (spot-send's names never start with a dot).
+			claimed := box + "/.claimed-" + strconv.Itoa(os.Getpid()) + "-" + f
+			if a.attached(ctl, "mv -- "+shellQuote(box+"/"+f)+" "+shellQuote(claimed)).Run() != nil {
+				continue
+			}
+			p, err := a.fetchOutbox(ctl, claimed, dest, f)
 			if err != nil {
+				_ = a.attached(ctl, "mv -- "+shellQuote(claimed)+" "+shellQuote(box+"/"+f)).Run()
 				logger.Warn("outbox download failed", "file", f, "err", err)
 				a.notice(ctl, tmuxTarget, "spot: could not copy "+f+" to the Mac: "+err.Error())
 				continue

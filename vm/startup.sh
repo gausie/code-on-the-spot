@@ -161,7 +161,7 @@ You run on a GCP VM that spot manages, in a git worktree of your own session; th
 - To give the user a file ("copy it to the host", "send it to my Mac"), run `spot-send <path>...`:
   it copies each file, and each folder as a zip, to `~/Downloads/spot/<repo>/<session>/` on the user'"'"'s Mac.
   Zip several files into one archive first when the user asks for one.
-- The user may run other harnesses or shells in this same worktree, in other tmux windows of the session:
+- The user may run other harnesses or shells in this same worktree, next to you:
   expect changes you did not make, and do not revert them.
 - Other sessions share this VM and its ports. Before starting a server, check that its port is free (`ss -ltnp`),
   and pick another port if another session holds it; never stop another session'"'"'s processes.'
@@ -392,28 +392,21 @@ set -g allow-passthrough on
 set -s extended-keys always
 set -as terminal-features 'xterm*:extkeys'
 set -s escape-time 10
-# Prefix a: another harness or a shell in a new window, in the session's
-# worktree, next to the session's own (prefix n and p switch windows).
-# Prefix C-a too, for Ctrl held down through both keys. The menu is a file
-# of its own so both keys share it.
-bind-key a source-file /etc/tmux-spot-menu.conf
-bind-key C-a source-file /etc/tmux-spot-menu.conf
+# Ctrl-] instead of Ctrl-b, which Claude Code uses (background a command).
+# More harnesses open as terminal splits and tabs on the Mac, not as tmux
+# windows, so the prefix is rarely needed: Ctrl-] d detaches.
+set -g prefix C-]
+unbind-key C-b
+bind-key C-] send-prefix
 set -g set-titles on
 set -g set-titles-string '#{?#{==:#{pane_title},#{host}},#S,#T}'
 set -g status-left-length 40
 set -g status-right-length 60
-set -g status-right '#{?#{==:#{pane_title},#{host}},,"#{=40:pane_title}" }C-b a: open agent  %H:%M'
+set -g status-right '#{?#{==:#{pane_title},#{host}},,"#{=40:pane_title}" }%H:%M'
 EOF
-cat > /etc/tmux-spot-menu.conf <<'EOF'
-display-menu -x C -y C -T "open in this worktree" \
-  claude c "new-window -c '#{session_path}' -n claude 'spot-harness claude'" \
-  codex x "new-window -c '#{session_path}' -n codex 'spot-harness codex'" \
-  agy g "new-window -c '#{session_path}' -n agy 'spot-harness agy'" \
-  opencode o "new-window -c '#{session_path}' -n opencode 'spot-harness opencode'" \
-  shell s "new-window -c '#{session_path}' -n shell 'spot-harness shell'"
-EOF
+rm -f /etc/tmux-spot-menu.conf
 
-# spot-harness opens a harness in a window next to the session's own, with
+# spot-harness runs a harness next to the session's own (helpers.go), with
 # the flags spot launches it with (yoloMode in session.go).
 cat > /usr/local/bin/spot-harness <<'EOF'
 #!/bin/bash -l
@@ -742,12 +735,14 @@ due() {
   [ -e "$spotdir/$name.exit" ] || [ -e "$spotdir/$name.finishing" ] ||
     [ -n "$(find "$spotdir/$name.stopped" -mtime +7 2>/dev/null)" ]
 }
+# alive: the session's harness, or one next to it (<t>~<harness>-<n>), runs.
+alive() { tmux ls -F '#{session_name}' 2>/dev/null | grep -qE "^$t(~|\$)"; }
 for state in /data/work/*/.spot/*.json; do
   [ -e "$state" ] || continue
   spotdir=$(dirname "$state"); repodir=$(dirname "$spotdir"); repo=$(basename "$repodir")
   name=$(basename "$state" .json); w="$repodir/$name"; m="/data/git/$repo.git"
   t=$(printf %s "$repo-$name" | tr -c 'A-Za-z0-9_-' _)
-  if tmux has-session -t "=$t" 2>/dev/null; then rm -f "$spotdir/$name.stopped"; continue; fi
+  if alive; then rm -f "$spotdir/$name.stopped"; continue; fi
   [ -e "$spotdir/$name.stopped" ] || touch "$spotdir/$name.stopped"
   due || continue
   base=$(jq -r .base "$state") || continue
@@ -761,7 +756,7 @@ for state in /data/work/*/.spot/*.json; do
   done
   [ -z "$keep" ] || continue
   # The session may have been resumed during the checks.
-  tmux has-session -t "=$t" 2>/dev/null && continue
+  alive && continue
   due || continue
   if [ -d "$w" ]; then
     st=$(git -C "$w" status --porcelain --untracked-files=all) && [ -z "$st" ] || continue
