@@ -74,9 +74,11 @@ and attaches your terminal to the harness running in tmux.
 Session names are letters, digits, `-` and `_`; without one, spot uses the date and time.
 Closing the terminal, or `Ctrl-] d`, detaches and leaves the agent running.
 The tmux key is `Ctrl-]`, so `Ctrl-b` reaches Claude Code.
-The mouse wheel scrolls the session's history in tmux, which keeps the last 50,000 lines.
-A drag selects in tmux and copies to the Mac's clipboard (iTerm2 needs Applications in terminal may access clipboard);
-hold Option (iTerm2, Ghostty) or Shift while dragging to use the terminal's own selection.
+The mouse wheel scrolls the session's history, with tmux keeping the last 50,000 lines for programs that leave scrolling to it.
+Click a file link in Codex's transcript to open the VM file in Codex's preview.
+If the VM was started before mouse mode was enabled, run `spot ssh tmux set-option -g mouse on` to enable clicks and scrolling without restarting it.
+When tmux handles selection, a drag copies to the Mac's clipboard (iTerm2 needs Applications in terminal may access clipboard).
+Hold Option (iTerm2, Ghostty) or Shift while dragging to use the terminal's own selection.
 
 ### Several harnesses in one session
 
