@@ -75,8 +75,10 @@ Session names are letters, digits, `-` and `_`; without one, spot uses the date 
 Closing the terminal, or `Ctrl-] d`, detaches and leaves the agent running.
 The tmux key is `Ctrl-]`, so `Ctrl-b` reaches Claude Code.
 The mouse wheel scrolls the session's history, with tmux keeping the last 50,000 lines for programs that leave scrolling to it.
-Click a web link to open it in the Mac's default browser, also when it wraps over several lines.
-Programs that handle the mouse themselves, such as Claude Code and Codex, get the click instead.
+While you hold Command, the terminal has the mouse as in a local shell, so links underline and Command-click opens them.
+If a link does not underline, move the pointer a little.
+The terminal opens only the first line of a link that a program wrapped, such as agy's sign-in link: click such a link without Command to open all of it.
+Programs that handle the mouse themselves, such as Claude Code and Codex, get clicks without Command.
 Click a file link in Codex's transcript to open the VM file in Codex's preview.
 If the VM was started before mouse mode was enabled, run `spot ssh tmux set-option -g mouse on` to enable clicks and scrolling without restarting it.
 When tmux handles selection, a drag copies to the Mac's clipboard (iTerm2 needs Applications in terminal may access clipboard).
@@ -229,7 +231,7 @@ is forwarded to the same port on the Mac's `127.0.0.1`,
 and tmux shows a line like `spot: VM port 3000 is at http://localhost:3000`.
 A Mac port that is already taken is reported and retried; `spot open <vm-port> <local-port>` forwards it elsewhere and opens the browser.
 
-On the VM, clicked links, `gh browse` and other commands that use `BROWSER` open HTTP and HTTPS links in the Mac's default browser through an attached `spot` terminal.
+On the VM, clicks on wrapped links, `gh browse` and other commands that use `BROWSER` open HTTP and HTTPS links in the Mac's default browser through an attached `spot` terminal.
 `BROWSER` defaults to `/usr/local/bin/spot-browser` in VM login shells, and you can set it to another browser.
 After upgrading, the VM installs the helper on its next boot, and the Mac picks up browser forwarding when you reattach with the rebuilt `spot`.
 

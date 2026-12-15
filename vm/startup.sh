@@ -222,18 +222,18 @@ for path in sorted(glob.glob("/run/spot/web-*.sock")):
 sys.exit("spot-browser: attach a spot terminal on the Mac to open this url")
 EOF
 chmod 755 /usr/local/bin/spot-browser
-# tmux takes the terminal's clicks (mouse mode below), so it opens web links
-# itself. Only the pane and the position come in as arguments: text from the
+# Command-click leaves links to the terminal (mousegate.go), which opens only
+# the first line of a link that a program wrapped. A plain click opens those
+# whole. Only the pane and the position come in as arguments: text from the
 # screen must not pass through tmux's shell command.
 cat > /usr/local/bin/spot-click <<'EOF'
 #!/usr/bin/python3
-# spot-click PANE X Y: opens the web link at that position on the Mac.
+# spot-click PANE X Y: opens the wrapped web link at that position on the Mac.
 import re
 import subprocess
 import sys
 import unicodedata
 
-ESCAPE = re.compile(r"\x1b\]8;[^;]*;(.*?)(?:\x1b\\|\x07)|\x1b\[[0-9;:]*m|[\x0e\x0f]")
 URL_CHARS = r"[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]"
 START = re.compile(r"https?://" + URL_CHARS + "+")
 REST = re.compile(URL_CHARS + "+")
@@ -252,23 +252,14 @@ def width(char):
 
 
 def parse(screen):
-    """Returns each line's text, the column of each character, and its link."""
-    rows, link = [], ""
+    """Returns each line's text and the column of each character."""
+    rows = []
     for line in screen.split("\n"):
-        text, columns, links, column, at = "", [], [], 0, 0
-        while at < len(line):
-            escape = ESCAPE.match(line, at)
-            if escape:
-                if escape.group(1) is not None:
-                    link = escape.group(1)
-                at = escape.end()
-                continue
-            text += line[at]
+        columns, column = [], 0
+        for char in line:
             columns.append(column)
-            links.append(link)
-            column += width(line[at])
-            at += 1
-        rows.append((text, columns, links))
+            column += width(char)
+        rows.append((line, columns))
     return rows
 
 
@@ -282,7 +273,7 @@ def trim(url):
     return url
 
 
-def url_at(rows, row, index, pane_width):
+def wrapped_url_at(rows, row, index, pane_width):
     for first in range(row + 1):
         text = rows[first][0]
         indent = len(text) - len(text.lstrip(" "))
@@ -290,7 +281,7 @@ def url_at(rows, row, index, pane_width):
             url, spans = match.group(), [(first, match.start(), match.end())]
             while True:
                 at, _, end = spans[-1]
-                text, columns, _ = rows[at]
+                text, columns = rows[at]
                 if end < len(text.rstrip()) or columns[end - 1] + 1 < pane_width - MARGIN or at + 1 == len(rows):
                     break
                 following = rows[at + 1][0]
@@ -301,7 +292,7 @@ def url_at(rows, row, index, pane_width):
                     break
                 url += rest.group()
                 spans.append((at + 1, start, rest.end()))
-            if any(r == row and start <= index < end for r, start, end in spans):
+            if len(spans) > 1 and any(r == row and start <= index < end for r, start, end in spans):
                 return trim(url)
     return ""
 
@@ -313,16 +304,16 @@ def main():
     scrolled = int(info[3]) if len(info) > 3 else 0
     # A URL can start above the visible part.
     above = min(20, history - scrolled)
-    rows = parse(tmux("capture-pane", "-e", "-p", "-t", pane, "-S", str(-scrolled - above), "-E", str(height - 1 - scrolled)))
+    rows = parse(tmux("capture-pane", "-p", "-t", pane, "-S", str(-scrolled - above), "-E", str(height - 1 - scrolled)))
     row = y + above
     if row >= len(rows):
         return
-    text, columns, links = rows[row]
+    text, columns = rows[row]
     index = next((i for i, char in enumerate(text) if columns[i] <= x < columns[i] + width(char)), None)
     if index is None:
         return
-    url = links[index] or url_at(rows, row, index, pane_width)
-    if not re.match(r"https?://", url):
+    url = wrapped_url_at(rows, row, index, pane_width)
+    if not url:
         return
     result = subprocess.run(["spot-browser", url], stderr=subprocess.PIPE)
     if result.returncode:
@@ -547,8 +538,8 @@ bind-key C-] send-prefix
 # terminal turns the wheel into arrow keys, which harnesses read as their
 # input history.
 set -g mouse on
-# A click on a web link opens it on the Mac, unless the program handles the
-# mouse itself. Links that programs mark as such also reach the terminal.
+# Links that programs mark as such reach the terminal. A click on a wrapped
+# web link opens it on the Mac, unless the program handles the mouse itself.
 set -as terminal-features 'xterm*:hyperlinks'
 bind-key -T root MouseUp1Pane if-shell -F -t = '#{mouse_any_flag}' { send-keys -M } { run-shell -b -t = '/usr/local/bin/spot-click #{pane_id} #{mouse_x} #{mouse_y}' }
 bind-key -T copy-mode MouseUp1Pane run-shell -b -t = '/usr/local/bin/spot-click #{pane_id} #{mouse_x} #{mouse_y}'

@@ -48,6 +48,7 @@ Start from the Mac's log, then look at the VM the session runs on.
 - `adopt.go`, `conversations.go`: `spot adopt`, which moves a conversation and the working tree from the Mac into a new session;
   `conversations.go` knows where each harness keeps its conversations.
 - `drop.go`: the attach's terminal input, which uploads files dropped onto the terminal.
+- `mousegate.go`, `modifiers_*.go`: hand the mouse to the terminal while Command is held, so its own links work.
 - `outbox.go`: downloads what `spot-send` on the VM puts in the session's outbox.
 - `harnessconfig.go`: `spot sync-config`, which copies the harnesses' safe configuration to the VM.
 - `clipboard*.go`: copies images from the Mac's clipboard to the VM's X clipboard (`Xvfb :99`) while attached, for Ctrl-V.
