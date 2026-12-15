@@ -55,7 +55,7 @@ Start from the Mac's log, then look at the VM the session runs on.
 - `run.go`, `git.go`: `spot run` snapshots and the VM's git mirrors.
 - `vm.go`, `gcp.go`: creating, starting and stopping the VM, SSH config, network and firewall checks.
 - `auth.go`, `iap.go`, `keychain_*.go`: the service account key, access tokens and the IAP tunnel.
-- `vm/startup.sh`: the VM's startup script (installs, `spot-term`, `spot-send`, `spot-info`, `spot-exec`, `spot-run`, `spot-idle`, `spot-gc`, `spot-prune`).
+- `vm/startup.sh`: the VM's startup script (installs, `spot-term`, `spot-send`, `spot-click`, `spot-info`, `spot-exec`, `spot-run`, `spot-idle`, `spot-gc`, `spot-prune`).
 - `dedicated.go`: dedicated VMs, one per `--dedicated` session.
 - `cleanup.go`: the daily background `spot sweep`, which finishes and deletes dedicated VMs stopped for over 7 days.
 - `helpers.go`: harnesses next to a session's own, each its own tmux session `<repo>-<name>~<harness>-<n>`.
