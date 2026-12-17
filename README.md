@@ -395,7 +395,10 @@ The Cloud Run function in `budgetguard/` stops every VM labelled `spot=vm` once 
 and sets the project metadata key `spot-budget-exceeded`.
 While that key is set, `spot up` refuses to start the VM and the idle watchdog powers it off.
 It stops the VMs first and then sets the key, so a failure to set the key never leaves the VM running.
-The function clears the key with the first notification of the next period and ignores late notifications from older periods.
+The function clears the key with the first notification below the budget, in the next period or after you raise the budget,
+and ignores late notifications from older periods.
+To start the VMs right after raising the budget, without waiting for the next notification (about every half hour),
+remove the key yourself: `gcloud compute project-info remove-metadata --project=$P --keys=spot-budget-exceeded`.
 Set it up with your own gcloud login, like the project.
 
 ```

@@ -1,7 +1,8 @@
 // Package budgetguard is a Cloud Run function that enforces the monthly
 // budget: when a budget notification reports spend at or above the budget,
 // it stops every spot VM and sets a project metadata flag that makes
-// `spot up` refuse to start one. The flag clears in the next period.
+// `spot up` refuse to start one. The flag clears in the next period, or
+// once spend is below a raised budget.
 package budgetguard
 
 import (
@@ -77,7 +78,9 @@ func decide(n notification, flag, newest string) action {
 		}
 		return a
 	}
-	if flag != "" && (!hasFlag || !period.Equal(flagged)) {
+	// Spend below the budget clears the flag: a new period started, or the
+	// budget was raised within the flagged one.
+	if flag != "" {
 		a.setFlag = new("")
 	}
 	return a
