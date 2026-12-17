@@ -15,21 +15,25 @@ import (
 	"golang.org/x/term"
 )
 
-// A repository's secrets live in the login keychain as one generic password
-// of this service, with the repository's name as its account: a JSON object
-// from environment variable name to value. On every connect spot writes them
-// to RAM on the VM (/run/spot/env/<repo>, gone on every stop), where the
-// login shells of the repository's sessions export them.
+// Secrets live in the login keychain as one generic password per scope, of
+// this service: a JSON object from environment variable name to value. The
+// scope is a repository's name, or globalScope for every session (repository
+// names always end in -<hex>, so they never clash with it). On every connect
+// spot writes them to RAM on the VM (/run/spot/env/<scope>, gone on every
+// stop), where login shells export the global ones and then their
+// repository's.
 const secretsService = "code-on-the-spot-secrets"
+
+const globalScope = "global"
 
 var errNotInKeychain = errors.New("not in the keychain")
 
 var validEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
-func envPath(r repo) string { return "/run/spot/env/" + r.name }
+func envPath(scope string) string { return "/run/spot/env/" + scope }
 
-func loadSecrets(r repo) (map[string]string, error) {
-	data, err := keychainLoad(secretsService, r.name)
+func loadSecrets(scope string) (map[string]string, error) {
+	data, err := keychainLoad(secretsService, scope)
 	if errors.Is(err, errNotInKeychain) {
 		return map[string]string{}, nil
 	}
@@ -38,23 +42,29 @@ func loadSecrets(r repo) (map[string]string, error) {
 	}
 	secrets := map[string]string{}
 	if err := json.Unmarshal(data, &secrets); err != nil {
-		return nil, fmt.Errorf("secrets of %s in the keychain: %w", r.name, err)
+		return nil, fmt.Errorf("secrets of %s in the keychain: %w", scope, err)
 	}
 	return secrets, nil
 }
 
-func saveSecrets(r repo, secrets map[string]string) error {
+func saveSecrets(scope string, secrets map[string]string) error {
 	data, err := json.Marshal(secrets)
 	if err != nil {
 		return err
 	}
-	return keychainSave(secretsService, r.name, "spot secrets ("+r.name+")", data)
+	return keychainSave(secretsService, scope, "spot secrets ("+scope+")", data)
 }
 
-// envFile is the shell script the VM's login shells source.
+// envFile is the shell script the VM's login shells source. Its first line
+// names the secrets, for SPOT_SECRETS.
 func envFile(secrets map[string]string) string {
+	if len(secrets) == 0 {
+		return ""
+	}
+	names := slices.Sorted(maps.Keys(secrets))
 	var b strings.Builder
-	for _, k := range slices.Sorted(maps.Keys(secrets)) {
+	fmt.Fprintf(&b, "# spot secrets: %s\n", strings.Join(names, " "))
+	for _, k := range names {
 		fmt.Fprintf(&b, "export %s=%s\n", k, shellQuote(secrets[k]))
 	}
 	return b.String()
@@ -82,15 +92,14 @@ func readSecret(in *os.File, name string) (string, error) {
 	return v, nil
 }
 
-// pushSecrets writes the repository's secrets to RAM on the VM, or removes
-// the file when there are none. Values go through stdin, never the command
-// line.
-func (a *App) pushSecrets(r repo) error {
-	secrets, err := loadSecrets(r)
+// pushSecrets writes a scope's secrets to RAM on the VM, or removes the
+// file when there are none. Values go through stdin, never the command line.
+func (a *App) pushSecrets(scope string) error {
+	secrets, err := loadSecrets(scope)
 	if err != nil {
 		return err
 	}
-	path := shellQuote(envPath(r))
+	path := shellQuote(envPath(scope))
 	script := "rm -f " + path
 	if len(secrets) > 0 {
 		script = "umask 077; mkdir -p /run/spot/env; cat > " + path + ".tmp && mv " + path + ".tmp " + path
@@ -101,22 +110,46 @@ func (a *App) pushSecrets(r repo) error {
 	return cmd.Run()
 }
 
-// secret runs spot secret set|rm|ls for the current repository and hands
-// a change to the VM right away when it is running.
+// secret runs spot secret set|rm|ls [--global] for the current repository,
+// or for every session, and hands a change to the VM right away when it is
+// running.
 func (a *App) secret(ctx context.Context, args []string) error {
-	r, err := currentRepo()
-	if err != nil {
-		return err
+	global := slices.Contains(args, "--global") || slices.Contains(args, "-g")
+	args = slices.DeleteFunc(args, func(s string) bool { return s == "--global" || s == "-g" })
+	if len(args) == 0 || args[0] == "ls" && len(args) != 1 || args[0] != "ls" && len(args) != 2 {
+		return errSecretUsage
 	}
-	secrets, err := loadSecrets(r)
-	if err != nil {
-		return err
-	}
+	r, rerr := currentRepo()
 	if args[0] == "ls" {
-		for _, k := range slices.Sorted(maps.Keys(secrets)) {
-			fmt.Println(k)
+		scopes := []string{globalScope}
+		if rerr == nil && !global {
+			scopes = append(scopes, r.name)
+		}
+		for _, scope := range scopes {
+			secrets, err := loadSecrets(scope)
+			if err != nil {
+				return err
+			}
+			label := "global"
+			if scope != globalScope {
+				label = "repository " + scope
+			}
+			for _, k := range slices.Sorted(maps.Keys(secrets)) {
+				fmt.Printf("%s\t%s\n", k, label)
+			}
 		}
 		return nil
+	}
+	scope := globalScope
+	if !global {
+		if rerr != nil {
+			return fmt.Errorf("%w; --global stores a secret for every session", rerr)
+		}
+		scope = r.name
+	}
+	secrets, err := loadSecrets(scope)
+	if err != nil {
+		return err
 	}
 	name := args[1]
 	if !validEnvName.MatchString(name) {
@@ -131,11 +164,13 @@ func (a *App) secret(ctx context.Context, args []string) error {
 		secrets[name] = v
 	case "rm":
 		if _, ok := secrets[name]; !ok {
-			return fmt.Errorf("no secret %s for %s", name, r.name)
+			return fmt.Errorf("no secret %s in %s", name, scope)
 		}
 		delete(secrets, name)
+	default:
+		return errSecretUsage
 	}
-	if err := saveSecrets(r, secrets); err != nil {
+	if err := saveSecrets(scope, secrets); err != nil {
 		return err
 	}
 	inst, err := a.instance(ctx)
@@ -151,7 +186,9 @@ func (a *App) secret(ctx context.Context, args []string) error {
 	if err := a.ensureUp(ctx); err != nil {
 		return err
 	}
-	a.say("%s has the change; new shells and harness starts of %s pick it up,", a.cfg.Name, r.name)
-	a.say("a running harness reloads with: . %s", envPath(r))
+	a.say("%s has the change; new shells and harness starts pick it up,", a.cfg.Name)
+	a.say("a running harness reloads with: . /etc/profile.d/spot.sh")
 	return nil
 }
+
+var errSecretUsage = errors.New("usage: spot secret set|rm <NAME> [--global], spot secret ls [--global]")

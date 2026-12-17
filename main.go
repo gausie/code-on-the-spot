@@ -4,6 +4,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -36,9 +37,9 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
   spot ssh <name>                                  shell in the session's worktree, on its dedicated VM if it has one
   spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
   spot sync-config                                 copy the harnesses' settings, instructions and skills to the VM
-  spot secret set <NAME>                           store an API key for this repository in the Keychain (prompt, or piped);
-                                                   its sessions on the VM get it as an environment variable
-  spot secret rm <NAME> | ls                       remove one, or list their names
+  spot secret set <NAME> [--global]                store an API key in the Keychain (prompt, or piped) for this
+                                                   repository's sessions, or every session; they get it as $NAME
+  spot secret rm <NAME> [--global] | ls            remove one, or list their names
   spot auth < key.json                             store the service account key in the login Keychain
   spot <harness>|shell|adopt --dedicated ...       start the session on a new VM of its own (for benchmarks)
   spot <command> --dedicated <id>                  run the command on that dedicated VM (IDs from spot ls)
@@ -353,8 +354,13 @@ func run(ctx context.Context, args []string) (int, error) {
 		ssh := a.ssh([]string{"-t"}, remote)
 		ssh.Stdin, ssh.Stdout, ssh.Stderr = os.Stdin, os.Stdout, os.Stderr
 		return 0, ssh.Run()
-	case cmd == "secret" && (len(rest) == 1 && rest[0] == "ls" || len(rest) == 2 && (rest[0] == "set" || rest[0] == "rm")):
-		return 0, a.secret(ctx, rest)
+	case cmd == "secret":
+		if err := a.secret(ctx, rest); errors.Is(err, errSecretUsage) {
+			return 2, err
+		} else if err != nil {
+			return 1, err
+		}
+		return 0, nil
 	case cmd == "login" && len(rest) == 1:
 		if err := a.ensureUp(ctx); err != nil {
 			return 1, err

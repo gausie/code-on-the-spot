@@ -362,8 +362,8 @@ func (a *App) waitReady(ctx context.Context, inst *compute.Instance) error {
 	}
 }
 
-// forwardCredentials copies the GitHub token and the current repository's
-// secrets into RAM on the VM (cleared on every stop) and sets the git
+// forwardCredentials copies the GitHub token, the global secrets and the
+// current repository's into RAM on the VM (cleared on every stop) and sets the git
 // identity, so agents can fetch, commit, push and call APIs.
 // A failed lookup keeps what the VM already has.
 func (a *App) forwardCredentials() error {
@@ -394,10 +394,15 @@ func (a *App) forwardCredentials() error {
 	if err := cmd.Run(); err != nil {
 		return err
 	}
-	// The secrets of the repository the command runs in (secrets.go).
+	// The global secrets and those of the repository the command runs in
+	// (secrets.go).
+	scopes := []string{globalScope}
 	if r, err := currentRepo(); err == nil {
-		if err := a.pushSecrets(r); err != nil {
-			a.say("secrets of %s: %v; the VM keeps the ones it has", r.name, err)
+		scopes = append(scopes, r.name)
+	}
+	for _, scope := range scopes {
+		if err := a.pushSecrets(scope); err != nil {
+			a.say("secrets of %s: %v; the VM keeps the ones it has", scope, err)
 		}
 	}
 	return nil

@@ -12,7 +12,7 @@ import (
 
 func TestEnvFile(t *testing.T) {
 	got := envFile(map[string]string{"GEMINI_API_KEY": "g'1 $x", "A": "line1\nline2"})
-	assert.Equal(t, "export A='line1\nline2'\nexport GEMINI_API_KEY='g'\\''1 $x'\n", got)
+	assert.Equal(t, "# spot secrets: A GEMINI_API_KEY\nexport A='line1\nline2'\nexport GEMINI_API_KEY='g'\\''1 $x'\n", got)
 	assert.Equal(t, "", envFile(map[string]string{}))
 
 	// bash reads back exactly the values.

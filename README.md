@@ -60,8 +60,9 @@ spot ssh [cmd]                                   shell on the VM
 spot ssh <name>                                  shell in the session's worktree, on its dedicated VM if it has one
 spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
 spot sync-config                                 copy the harnesses' settings, instructions and skills to the VM
-spot secret set <NAME>                           store an API key for this repository in the Keychain (prompt, or piped)
-spot secret rm <NAME> | ls                       remove one, or list their names
+spot secret set <NAME> [--global]                store an API key in the Keychain (prompt, or piped) for this
+                                                 repository's sessions, or every session; they get it as $NAME
+spot secret rm <NAME> [--global] | ls            remove one, or list their names
 spot auth < key.json                             store the service account key in the login Keychain
 spot <harness>|shell|adopt --dedicated ...       start the session on a new VM of its own (for benchmarks)
 spot <command> --dedicated <id>                  run the command on that dedicated VM (IDs from spot ls)
@@ -200,21 +201,27 @@ The VM is still a Spot VM on a shared host: it removes neighbours among your ses
 ### API keys and other secrets
 
 `spot secret set NAME` stores a value for the current repository in the Mac's login Keychain,
-and the repository's sessions on the VM get it as the environment variable `NAME`:
+and the repository's sessions on the VM get it as the environment variable `NAME`.
+With `--global` (`-g`) every session gets it, in any repository; a repository's value wins over a global one of the same name.
 
 ```
 spot secret set GEMINI_API_KEY                                 # asks for the value, without echo
 op read op://Private/TypeSafe/credential | spot secret set TYPESAFE_AI_API_KEY
-spot secret ls                                                 # names only
+spot secret set --global OPENAI_API_KEY                        # for every session
+spot secret ls                                                 # names and scopes, no values
 spot secret rm GEMINI_API_KEY
 ```
 
-Every spot command run in the repository copies its secrets, over SSH and through stdin, to `/run/spot/env/<repo>` on the VM:
+Every spot command copies the global secrets, and those of the repository it runs in, over SSH and through stdin
+to `/run/spot/env/global` and `/run/spot/env/<repo>` on the VM:
 RAM in the `spot` user's mode 700 `/run/spot`, gone on every stop, never on the data disk, in git or on a command line.
 `spot secret set` and `rm` copy them at once when the VM is running.
-Login shells export them: the harness's, `spot ssh <session>` and `spot run`, found by `SPOT_REPO` or by a working directory under `/data/work/<repo>/`.
-A harness already running keeps its environment; the guidance tells agents to load a new key with `. /run/spot/env/$SPOT_REPO`,
-never to print keys or write them into files that could be committed, and to ask for a missing one by its `spot secret set` command.
+Login shells export them: the harness's, `spot ssh <session>` and `spot run`, which find the repository by `SPOT_REPO`
+or by a working directory under `/data/work/<repo>/`.
+`SPOT_SECRETS` lists the names, so `spot-info` shows them too,
+and the guidance tells agents to use these variables instead of asking for keys or looking for `.env` files,
+to reload them in a running harness with `. /etc/profile.d/spot.sh`, never to print them or write them into files that could be committed,
+and to ask for a missing key by its `spot secret set` command.
 A dedicated VM gets them with the next command that talks to it (`spot attach`, or any command with `--dedicated <id>`).
 
 Tools that read only a `.env` file can still use `.worktreeinclude` (see Sessions), but that copies the file onto the VM's data disk,
@@ -455,8 +462,8 @@ Nothing on the VM is reachable from the internet.
   and tmux sessions are addressed by exact name.
 - `spot run` stages its snapshot with git hooks and fsmonitor disabled.
   An `origin` URL with a token or password in it is refused instead of being stored in the VM's mirror.
-- Credentials on the VM: the GitHub token and the repository's secrets (`spot secret`) live in RAM (`/run/spot`, gone on every stop).
-  The secrets are a Keychain item that spot creates per repository (service `code-on-the-spot-secrets`, account the repository's name),
+- Credentials on the VM: the GitHub token and the secrets (`spot secret`) live in RAM (`/run/spot`, gone on every stop).
+  The secrets are Keychain items that spot creates (service `code-on-the-spot-secrets`, account `global` or the repository's name),
   read like the service account key.
   The harness logins live in the `spot` user's home on the boot disk.
   The VM has no Google service account, so its metadata server hands out no Google credentials.
@@ -474,7 +481,7 @@ Accepted trade-offs:
 - The `spot` user has passwordless sudo and Docker access; the VM is a single-user machine and all sessions share one trust domain.
 - The GitHub token is exported as `GH_TOKEN` on the VM so agents can push and open pull requests;
   any code an agent runs there can read it. Use a fine-grained token if that is too broad.
-- Secrets are exported to the repository's sessions, so any code an agent runs there can read and send them,
+- Secrets are exported to the sessions, global ones to every session on every VM, so any code an agent runs there can read and send them,
   and every session on the same VM can read every repository's file in `/run/spot/env`.
   Store keys scoped to what the agent needs, with spending limits where the provider offers them.
 - While a terminal is attached, every image copied on the Mac reaches the VM's X clipboard, where anything running on the VM can read it.
