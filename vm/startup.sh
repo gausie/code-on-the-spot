@@ -163,6 +163,10 @@ You run on a GCP VM that spot manages, in a git worktree of your own session; th
   Zip several files into one archive first when the user asks for one.
 - The user may run other harnesses or shells in this same worktree, next to you:
   expect changes you did not make, and do not revert them.
+- API keys the user stored with `spot secret` are exported as environment variables in your shell.
+  If the user adds one while you run, load it with `. /run/spot/env/$SPOT_REPO`.
+  Never print them or write them into files that could be committed; when a tool needs a `.env` file, keep it git-ignored.
+  When a key is missing, ask the user to run `spot secret set <NAME>` on the Mac in this repository.
 - Other sessions share this VM and its ports. Before starting a server, check that its port is free (`ss -ltnp`),
   and pick another port if another session holds it; never stop another session'"'"'s processes.'
 for g in ~/.claude/CLAUDE.md ~/.codex/AGENTS.md ~/.gemini/GEMINI.md ~/.config/opencode/AGENTS.md; do
@@ -190,6 +194,13 @@ export GOFLAGS=-trimpath
 export GOLANGCI_LINT_CACHE=/data/cache/golangci-lint npm_config_cache=/data/cache/npm
 export DISPLAY=:99
 [ -r /run/spot/gh-token ] && export GH_TOKEN=$(cat /run/spot/gh-token)
+# The repository's secrets (spot secret), which the Mac forwards into /run
+# (RAM): by the session's SPOT_REPO, else by a working directory under
+# /data/work/<repo>/ (spot ssh <session>, spot run).
+spot_repo=${SPOT_REPO:-}
+case $PWD in /data/work/*/*) [ -n "$spot_repo" ] || { spot_repo=${PWD#/data/work/}; spot_repo=${spot_repo%%/*}; } ;; esac
+[ -n "$spot_repo" ] && [ -r "/run/spot/env/$spot_repo" ] && . "/run/spot/env/$spot_repo"
+unset spot_repo
 EOF
 
 # Git asks for GitHub credentials with the token the Mac forwards into /run (RAM).
@@ -552,11 +563,12 @@ cat > /usr/local/bin/spot-exec <<'EOF'
 #!/bin/bash
 # spot-exec DIR CMD...: run CMD in DIR with the spot environment, marked as a
 # job so the idle watchdog keeps the VM up while it runs.
-source /etc/profile.d/spot.sh
 dir=$1; shift
 echo "$dir" > "/run/spot/jobs/$$"
 trap 'rm -f /run/spot/jobs/$$' EXIT
 cd "$dir" || exit 1
+# After cd: the profile finds the repository's secrets by the directory.
+source /etc/profile.d/spot.sh
 run() { if [ $# -eq 1 ]; then bash -c "$1"; else "$@"; fi; }
 [ -t 0 ] && { run "$@"; exit; }
 # Without a terminal, a dropped connection sends no hangup: the command runs

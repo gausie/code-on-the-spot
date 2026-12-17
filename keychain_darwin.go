@@ -76,6 +76,7 @@ static OSStatus spot_put(const char *path, const char *service, const char *acco
 import "C"
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -109,19 +110,32 @@ func keychainError(st C.OSStatus) error {
 }
 
 func loadKey(project string) ([]byte, error) {
+	key, err := keychainLoad(keychainService, project)
+	if errors.Is(err, errNotInKeychain) {
+		return nil, errNoKey
+	}
+	return key, err
+}
+
+func saveKey(project string, key []byte) error {
+	return keychainSave(keychainService, project, "spot service account key ("+project+")", key)
+}
+
+// keychainLoad reads a generic password from the login keychain.
+func keychainLoad(service, account string) ([]byte, error) {
 	path, err := loginKeychain()
 	if err != nil {
 		return nil, err
 	}
 	defer C.free(unsafe.Pointer(path))
-	service, account := C.CString(keychainService), C.CString(project)
-	defer C.free(unsafe.Pointer(service))
-	defer C.free(unsafe.Pointer(account))
+	s, acc := C.CString(service), C.CString(account)
+	defer C.free(unsafe.Pointer(s))
+	defer C.free(unsafe.Pointer(acc))
 	var data unsafe.Pointer
 	var n C.long
-	st := C.spot_get(path, service, account, &data, &n)
+	st := C.spot_get(path, s, acc, &data, &n)
 	if st == C.errSecItemNotFound {
-		return nil, errNoKey
+		return nil, errNotInKeychain
 	}
 	if st != C.errSecSuccess {
 		return nil, keychainError(st)
@@ -130,20 +144,22 @@ func loadKey(project string) ([]byte, error) {
 	return C.GoBytes(data, C.int(n)), nil
 }
 
-func saveKey(project string, key []byte) error {
+// keychainSave writes a generic password to the login keychain. spot
+// creates the item, so macOS lets only the spot binary read it without
+// asking.
+func keychainSave(service, account, label string, data []byte) error {
 	path, err := loginKeychain()
 	if err != nil {
 		return err
 	}
 	defer C.free(unsafe.Pointer(path))
-	service, account := C.CString(keychainService), C.CString(project)
-	label := C.CString("spot service account key (" + project + ")")
-	defer C.free(unsafe.Pointer(service))
-	defer C.free(unsafe.Pointer(account))
-	defer C.free(unsafe.Pointer(label))
-	data := C.CBytes(key)
-	defer C.free(data)
-	if st := C.spot_put(path, service, account, label, data, C.long(len(key))); st != C.errSecSuccess {
+	s, acc, l := C.CString(service), C.CString(account), C.CString(label)
+	defer C.free(unsafe.Pointer(s))
+	defer C.free(unsafe.Pointer(acc))
+	defer C.free(unsafe.Pointer(l))
+	d := C.CBytes(data)
+	defer C.free(d)
+	if st := C.spot_put(path, s, acc, l, d, C.long(len(data))); st != C.errSecSuccess {
 		return keychainError(st)
 	}
 	return nil

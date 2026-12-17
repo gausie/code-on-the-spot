@@ -362,8 +362,9 @@ func (a *App) waitReady(ctx context.Context, inst *compute.Instance) error {
 	}
 }
 
-// forwardCredentials copies the GitHub token into RAM on the VM (cleared on
-// every stop) and sets the git identity, so agents can fetch, commit and push.
+// forwardCredentials copies the GitHub token and the current repository's
+// secrets into RAM on the VM (cleared on every stop) and sets the git
+// identity, so agents can fetch, commit, push and call APIs.
 // A failed lookup keeps what the VM already has.
 func (a *App) forwardCredentials() error {
 	token, err := exec.Command("gh", "auth", "token").Output()
@@ -390,7 +391,16 @@ func (a *App) forwardCredentials() error {
 	cmd := a.ssh(nil, script)
 	cmd.Stdin = strings.NewReader(strings.TrimSpace(string(token)))
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	// The secrets of the repository the command runs in (secrets.go).
+	if r, err := currentRepo(); err == nil {
+		if err := a.pushSecrets(r); err != nil {
+			a.say("secrets of %s: %v; the VM keeps the ones it has", r.name, err)
+		}
+	}
+	return nil
 }
 
 // down stops the VM. Without force it refuses while a terminal is attached
