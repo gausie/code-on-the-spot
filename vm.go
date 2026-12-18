@@ -194,7 +194,10 @@ func (a *App) ensureUp(ctx context.Context) error {
 	if err := a.waitReady(ctx, inst); err != nil {
 		return err
 	}
-	if a.created {
+	switch {
+	case a.created && !onMac:
+		a.say("%s has no harness settings yet; run spot sync-config on the Mac", a.cfg.Name)
+	case a.created:
 		if err := a.syncConfig(); err != nil {
 			a.say("harness config: %v; retry with spot sync-config", err)
 		}

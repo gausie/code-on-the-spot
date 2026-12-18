@@ -24,8 +24,19 @@ func (r repo) mirror() string { return "/data/git/" + r.name + ".git" }
 
 func (r repo) work(name string) string { return "/data/work/" + r.name + "/" + name }
 
-func currentRepo() (repo, error) {
-	root, err := gitOut("", "rev-parse", "--show-toplevel")
+// short is the repository's name without its hash.
+func (r repo) short() string {
+	if i := strings.LastIndexByte(r.name, '-'); i > 0 {
+		return r.name[:i]
+	}
+	return r.name
+}
+
+func currentRepo() (repo, error) { return repoAt("") }
+
+// repoAt is the checkout in dir, or in the working directory for "".
+func repoAt(dir string) (repo, error) {
+	root, err := gitOut(dir, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return repo{}, fmt.Errorf("not in a git repository: %w", err)
 	}
@@ -166,7 +177,7 @@ func (a *App) copyIncludes(r repo, remote string) (bool, error) {
 	if list == "" {
 		return false, nil
 	}
-	tar := exec.Command("tar", "-c", "--no-xattrs", "--no-mac-metadata", "--null", "-T", "-")
+	tar := exec.Command("tar", append(append([]string{"-c"}, tarNoMetadata()...), "--null", "-T", "-")...)
 	tar.Dir = r.root
 	// No AppleDouble ._ files for extended attributes: they would show up as
 	// untracked files in the worktree.

@@ -70,11 +70,14 @@ func (a *App) pollOutbox(ctx context.Context, ctl, tmuxTarget string, r repo, na
 			if err != nil {
 				_ = a.attached(ctl, "mv -- "+shellQuote(claimed)+" "+shellQuote(box+"/"+f)).Run()
 				logger.Warn("outbox download failed", "file", f, "err", err)
-				a.notice(ctl, tmuxTarget, "spot: could not copy "+f+" to the Mac: "+err.Error())
+				a.notice(ctl, tmuxTarget, "spot: could not copy "+f+" to "+thisMachine()+": "+err.Error())
 				continue
 			}
 			logger.Info("outbox download", "file", f, "path", p)
-			a.notice(ctl, tmuxTarget, "spot: "+f+" is on the Mac at "+p)
+			a.notice(ctl, tmuxTarget, "spot: "+f+" is on "+thisMachine()+" at "+p)
+			if !onMac {
+				continue
+			}
 			_ = exec.Command("osascript", "-e", "on run argv\ndisplay notification (item 1 of argv) with title \"spot\"\nend run", f+" arrived in Downloads").Run()
 		}
 	}

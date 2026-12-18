@@ -22,6 +22,9 @@ type Config struct {
 	DataGB      int64  `json:"data_gb"`
 	IdleMinutes int    `json:"idle_minutes"`
 	MaxHours    int    `json:"max_hours"`
+	// Repos are checkouts spot dash lists besides the ones spot has seen
+	// (~/ allowed).
+	Repos []string `json:"repos,omitzero"`
 }
 
 var defaultConfig = Config{

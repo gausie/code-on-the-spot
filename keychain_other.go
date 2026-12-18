@@ -2,23 +2,30 @@
 
 package main
 
-import "errors"
+import "path/filepath"
 
-// spot runs on macOS; this lets the package build and test elsewhere,
-// such as on the VM through spot run.
+// Off the Mac the service account key and the secrets live in files
+// (keyring.go).
+const keyStore = "key store (~/.config/spot/keyring)"
 
-func loadKey(string) ([]byte, error) {
-	return nil, errors.New("the service account key lives in the macOS Keychain")
+func keyringBase() (string, error) {
+	dir, err := configDir()
+	return filepath.Join(dir, "keyring"), err
 }
 
-func saveKey(string, []byte) error {
-	return errors.New("the service account key lives in the macOS Keychain")
+func keychainLoad(service, account string) ([]byte, error) {
+	base, err := keyringBase()
+	if err != nil {
+		return nil, err
+	}
+	return keyringLoad(base, service, account)
 }
 
-func keychainLoad(string, string) ([]byte, error) {
-	return nil, errors.New("secrets live in the macOS Keychain")
-}
-
-func keychainSave(string, string, string, []byte) error {
-	return errors.New("secrets live in the macOS Keychain")
+// keychainSave stores data; the label only names Keychain items on the Mac.
+func keychainSave(service, account, _ string, data []byte) error {
+	base, err := keyringBase()
+	if err != nil {
+		return err
+	}
+	return keyringSave(base, service, account, data)
 }

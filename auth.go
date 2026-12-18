@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"cloud.google.com/go/compute/metadata"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 )
@@ -21,12 +22,33 @@ const serviceAccountName = "spot-cli"
 
 const cloudPlatformScope = "https://www.googleapis.com/auth/cloud-platform"
 
-var errNoKey = errors.New("no service account key in the Keychain; set one up with spot auth (see the README)")
+// The service account key is stored under this service, with the project id
+// as its account (keychain_darwin.go, keychain_other.go).
+const keychainService = "code-on-the-spot"
 
-// keyTokenSource mints access tokens from the service account key in the
-// Keychain. Tokens and their expiry are cached per project in a mode 600
-// file for up to an hour, so most spot commands and every SSH connection
-// skip the Keychain.
+var errNoKey = errors.New("no service account key in the " + keyStore + "; set one up with spot auth (see the README)")
+
+func spotCLIEmail(project string) string {
+	return serviceAccountName + "@" + project + ".iam.gserviceaccount.com"
+}
+
+func loadKey(project string) ([]byte, error) {
+	key, err := keychainLoad(keychainService, project)
+	if errors.Is(err, errNotInKeychain) {
+		return nil, errNoKey
+	}
+	return key, err
+}
+
+func saveKey(project string, key []byte) error {
+	return keychainSave(keychainService, project, "spot service account key ("+project+")", key)
+}
+
+// keyTokenSource mints access tokens from the stored service account key.
+// Tokens and their expiry are cached per project in a mode 600 file for up
+// to an hour, so most spot commands and every SSH connection skip the key
+// store. Off the Mac without a stored key, it uses the application default
+// credentials when they are spot-cli's.
 type keyTokenSource struct {
 	ctx            context.Context
 	project, cache string
@@ -52,6 +74,13 @@ func (k keyTokenSource) Token() (*oauth2.Token, error) {
 		return &oauth2.Token{AccessToken: tok.AccessToken, Expiry: tok.Expiry}, nil
 	}
 	key, err := loadKey(k.project)
+	if errors.Is(err, errNoKey) && !onMac {
+		ts, err := adcTokenSource(k.ctx, k.project)
+		if err != nil {
+			return nil, err
+		}
+		return ts.Token()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +88,7 @@ func (k keyTokenSource) Token() (*oauth2.Token, error) {
 		KeyID string `json:"private_key_id"`
 	}
 	if err := json.Unmarshal(key, &id); err != nil {
-		return nil, fmt.Errorf("service account key in the Keychain: %w", err)
+		return nil, fmt.Errorf("service account key in the %s: %w", keyStore, err)
 	}
 	// A key stored before the id file existed; spot auth replaces it later.
 	if len(keyID) == 0 {
@@ -69,7 +98,7 @@ func (k keyTokenSource) Token() (*oauth2.Token, error) {
 	}
 	creds, err := google.CredentialsFromJSONWithType(k.ctx, key, google.ServiceAccount, cloudPlatformScope)
 	if err != nil {
-		return nil, fmt.Errorf("service account key in the Keychain: %w", err)
+		return nil, fmt.Errorf("service account key in the %s: %w", keyStore, err)
 	}
 	t, err := creds.TokenSource.Token()
 	if err != nil {
@@ -110,7 +139,7 @@ func writePrivate(path string, data []byte) error {
 }
 
 // storeKey reads the key (JSON) of the project's spot-cli service account
-// from r, checks that it mints a token, and stores it in the login Keychain,
+// from r, checks that it mints a token, and stores it in the key store,
 // replacing an earlier one.
 func storeKey(ctx context.Context, cfg Config, dir string, r io.Reader) error {
 	key, err := io.ReadAll(io.LimitReader(r, 64<<10))
@@ -126,7 +155,7 @@ func storeKey(ctx context.Context, cfg Config, dir string, r io.Reader) error {
 		return fmt.Errorf("not a service account key: %w", err)
 	}
 	// A key of another account would quietly give spot that account's rights.
-	if want := serviceAccountName + "@" + cfg.Project + ".iam.gserviceaccount.com"; id.ClientEmail != want || id.ProjectID != cfg.Project {
+	if want := spotCLIEmail(cfg.Project); id.ClientEmail != want || id.ProjectID != cfg.Project {
 		return fmt.Errorf("the key belongs to %s in project %s; spot needs a key of %s", id.ClientEmail, id.ProjectID, want)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -152,14 +181,54 @@ func storeKey(ctx context.Context, cfg Config, dir string, r io.Reader) error {
 		return err
 	}
 	if err := saveKey(cfg.Project, key); err != nil {
-		return fmt.Errorf("store the key in the Keychain: %w", err)
+		return fmt.Errorf("store the key in the %s: %w", keyStore, err)
 	}
 	// Tokens from the previous key are no longer used.
 	if err := writePrivate(keyIDFile(tokenCache(dir, cfg.Project)), []byte(id.KeyID)); err != nil {
 		return err
 	}
-	fmt.Printf("stored the key of %s in the login Keychain\n", id.ClientEmail)
+	fmt.Printf("stored the key of %s in the %s\n", id.ClientEmail, keyStore)
 	return nil
+}
+
+// adcTokenSource returns the application default credentials, such as the
+// service account of the GCE VM spot runs on, but only when they are
+// spot-cli's: other credentials would give spot their rights.
+func adcTokenSource(ctx context.Context, project string) (oauth2.TokenSource, error) {
+	creds, err := google.FindDefaultCredentials(ctx, cloudPlatformScope)
+	if err != nil {
+		return nil, errNoKey
+	}
+	email, err := adcAccount(ctx, creds)
+	if err != nil {
+		return nil, fmt.Errorf("%w (application default credentials: %v)", errNoKey, err)
+	}
+	if want := spotCLIEmail(project); email != want {
+		return nil, fmt.Errorf("%w; the application default credentials are %s, not %s", errNoKey, email, want)
+	}
+	return creds.TokenSource, nil
+}
+
+// adcAccount is the service account behind application default
+// credentials: the key file's client_email, or on GCE the VM's account.
+func adcAccount(ctx context.Context, creds *google.Credentials) (string, error) {
+	if len(creds.JSON) > 0 {
+		var f struct {
+			Type        string `json:"type"`
+			ClientEmail string `json:"client_email"`
+		}
+		if err := json.Unmarshal(creds.JSON, &f); err != nil {
+			return "", err
+		}
+		if f.ClientEmail == "" {
+			return "", fmt.Errorf("%s credentials name no service account", f.Type)
+		}
+		return f.ClientEmail, nil
+	}
+	if !metadata.OnGCE() {
+		return "", errors.New("no service account")
+	}
+	return metadata.EmailWithContext(ctx, "default")
 }
 
 // tunnel is the SSH ProxyCommand: it carries stdin and stdout through an

@@ -76,17 +76,16 @@ static OSStatus spot_put(const char *path, const char *service, const char *acco
 import "C"
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"unsafe"
 )
 
-// The service account key lives in the login keychain as a generic password
-// of this service, with the project id as its account. spot creates the
-// item, so macOS lets only the spot binary read it without asking.
-const keychainService = "code-on-the-spot"
+// On the Mac the service account key and the secrets are generic passwords
+// in the login keychain. spot creates the items, so macOS lets only the spot
+// binary read them without asking.
+const keyStore = "login Keychain"
 
 func loginKeychain() (*C.char, error) {
 	home, err := os.UserHomeDir()
@@ -107,18 +106,6 @@ func keychainError(st C.OSStatus) error {
 		return fmt.Errorf("keychain error %d", int(st))
 	}
 	return fmt.Errorf("keychain: %s", C.GoString((*C.char)(unsafe.Pointer(&buf[0]))))
-}
-
-func loadKey(project string) ([]byte, error) {
-	key, err := keychainLoad(keychainService, project)
-	if errors.Is(err, errNotInKeychain) {
-		return nil, errNoKey
-	}
-	return key, err
-}
-
-func saveKey(project string, key []byte) error {
-	return keychainSave(keychainService, project, "spot service account key ("+project+")", key)
 }
 
 // keychainLoad reads a generic password from the login keychain.

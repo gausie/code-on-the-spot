@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/oauth2/google"
 )
 
 func TestStoreKeyRejectsOtherAccounts(t *testing.T) {
@@ -22,4 +23,14 @@ func TestStoreKeyRejectsOtherAccounts(t *testing.T) {
 		err := storeKey(t.Context(), cfg, t.TempDir(), strings.NewReader(tc.key))
 		assert.Equal(t, tc.want, err.Error())
 	}
+}
+
+func TestADCAccount(t *testing.T) {
+	email, err := adcAccount(t.Context(), &google.Credentials{JSON: []byte(`{"type":"service_account","client_email":"spot-cli@p1.iam.gserviceaccount.com"}`)})
+	assert.NoError(t, err)
+	assert.Equal(t, "spot-cli@p1.iam.gserviceaccount.com", email)
+
+	// A person's gcloud login names no service account.
+	_, err = adcAccount(t.Context(), &google.Credentials{JSON: []byte(`{"type":"authorized_user","client_id":"x"}`)})
+	assert.EqualError(t, err, "authorized_user credentials name no service account")
 }

@@ -149,7 +149,7 @@ func (a *App) open(ctx context.Context, remotePort, localPort int) error {
 	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
 	defer stop()
 	url := fmt.Sprintf("http://127.0.0.1:%d", localPort)
-	_ = exec.Command("open", url).Run()
+	openBrowser(url)
 	a.say("VM port %d is at %s; Ctrl-C ends the forward", remotePort, url)
 	for {
 		c, err := l.Accept()

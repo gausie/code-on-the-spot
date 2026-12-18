@@ -360,6 +360,7 @@ func (a *App) launch(r repo, name string, s session, resume bool) error {
 // the session running; when the harness exits, the session is finished.
 // With a.helper set it attaches to that helper instead (helpers.go).
 func (a *App) attachLoop(ctx context.Context, r repo, name string) error {
+	a.rememberRepo(r)
 	reconnecting, failures := false, 0
 	attachedAt := time.Now()
 	for {

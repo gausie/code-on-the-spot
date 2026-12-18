@@ -36,7 +36,8 @@ const (
 )
 
 func inITerm() bool {
-	return os.Getenv("TERM_PROGRAM") == "iTerm.app" && term.IsTerminal(int(os.Stdout.Fd()))
+	// Off the Mac the profile would land on the wrong machine.
+	return onMac && os.Getenv("TERM_PROGRAM") == "iTerm.app" && term.IsTerminal(int(os.Stdout.Fd()))
 }
 
 // itermProfileJSON is the Dynamic Profile: parent's settings and key

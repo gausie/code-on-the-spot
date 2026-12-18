@@ -28,6 +28,7 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
   spot close <name> <harness>                      end a harness that runs next to the session's own
   spot pick                                        ask what to run in this terminal (the command of spot's iTerm profile)
   spot ls                                          sessions of the current repository: running, stopped or exited
+  spot dash                                        the VM and the sessions of every known repository, for phones
   spot rm <name>                                   discard a session's worktree and branch on the VM (and its dedicated VM)
   spot run [--] <cmd...>                           run a command on the VM against the current working tree
   spot open <vm-port> [local-port]                 forward a VM port to the Mac and open it in the browser
@@ -37,10 +38,10 @@ const usage = `spot runs coding agents and builds on a shared GCP Spot VM.
   spot ssh <name>                                  shell in the session's worktree, on its dedicated VM if it has one
   spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
   spot sync-config                                 copy the harnesses' settings, instructions and skills to the VM
-  spot secret set <NAME> [--global]                store an API key in the Keychain (prompt, or piped) for this
-                                                   repository's sessions, or every session; they get it as $NAME
+  spot secret set <NAME> [--global]                store an API key in the ` + keyStore + ` (prompt, or piped)
+                                                   for this repository's sessions, or every session; they get it as $NAME
   spot secret rm <NAME> [--global] | ls            remove one, or list their names
-  spot auth < key.json                             store the service account key in the login Keychain
+  spot auth < key.json                             store the service account key in the ` + keyStore + `
   spot <harness>|shell|adopt --dedicated ...       start the session on a new VM of its own (for benchmarks)
   spot <command> --dedicated <id>                  run the command on that dedicated VM (IDs from spot ls)
   spot rm --dedicated <id>                         delete a dedicated VM, its disk and everything on it
@@ -308,6 +309,10 @@ func run(ctx context.Context, args []string) (int, error) {
 	case cmd == "up":
 		return 0, a.ensureUp(ctx)
 	case cmd == "sync-config" && len(rest) == 0:
+		if !onMac {
+			// The VM's harness settings come from the Mac; this box's would replace them.
+			return 1, errors.New("spot sync-config copies the Mac's harness settings; run it on the Mac")
+		}
 		if err := a.ensureUp(ctx); err != nil {
 			return 1, err
 		}
@@ -327,6 +332,11 @@ func run(ctx context.Context, args []string) (int, error) {
 			return 0, nil
 		}
 		return 0, a.ensureUp(ctx)
+	case cmd == "dash" && len(rest) == 0:
+		if dedicated {
+			return 2, errors.New("spot dash lists the shared VM's sessions; it takes no --dedicated")
+		}
+		return 0, a.dash(ctx)
 	case cmd == "status":
 		return 0, a.status(ctx)
 	case cmd == "ssh":

@@ -51,6 +51,7 @@ spot attach [name] [harness]                     reattach from any terminal; wak
 spot close <name> <harness>                      end a harness that runs next to the session's own
 spot pick                                        ask what to run in this terminal (the command of spot's iTerm profile)
 spot ls                                          sessions of the current repository: running, stopped or exited
+spot dash                                        the VM and the sessions of every known repository, for phones
 spot rm <name>                                   discard a session's worktree and branch on the VM (and its dedicated VM)
 spot run [--] <cmd...>                           run a command on the VM against the current working tree
 spot open <vm-port> [local-port]                 forward a VM port to the Mac and open it in the browser
@@ -60,8 +61,8 @@ spot ssh [cmd]                                   shell on the VM
 spot ssh <name>                                  shell in the session's worktree, on its dedicated VM if it has one
 spot login claude|codex|agy|opencode             sign a harness in on the VM (once)
 spot sync-config                                 copy the harnesses' settings, instructions and skills to the VM
-spot secret set <NAME> [--global]                store an API key in the Keychain (prompt, or piped) for this
-                                                 repository's sessions, or every session; they get it as $NAME
+spot secret set <NAME> [--global]                store an API key in the login Keychain (prompt, or piped)
+                                                 for this repository's sessions, or every session; they get it as $NAME
 spot secret rm <NAME> [--global] | ls            remove one, or list their names
 spot auth < key.json                             store the service account key in the login Keychain
 spot <harness>|shell|adopt --dedicated ...       start the session on a new VM of its own (for benchmarks)
@@ -364,6 +365,7 @@ must allow keys for this project.
    ```
 
    The zone must be in the NAT's region.
+   An optional `repos` lists checkouts for `spot dash` (absolute or `~/` paths; see below).
 
 5. Create a key and hand it straight to spot, which stores it in your login Keychain; the key never touches the disk
    (`CLOUDSDK_CORE_LOG_HTTP=false` keeps it out of gcloud's logs even if you turned HTTP logging on):
@@ -428,6 +430,74 @@ The budget's currency must match the billing account's.
 Test it with `gcloud pubsub topics publish spot-budget --project=$P --message='{"budgetAmount":100,"costAmount":1,"costIntervalStart":"2026-01-01T00:00:00Z"}'`
 and read the function's log.
 
+## From a phone: spot dash on an always-on box
+
+`spot dash` shows the VM and the sessions of every repository spot knows, in a screen made for 40 to 50 columns.
+Run it on an always-on Linux box that you reach from a phone over SSH or mosh (Blink or Termius on iOS, Termux on Android),
+and you can look in on the agents, attach to one, start new sessions and wake or stop the VM while the Mac sleeps.
+
+```
+ ◆ spot                             ● running
+ n4-standard-16 · europe-west4-a · idle 20m
+
+ COSMO ──────────────────────────────────────
+ ┃ fix-auth                        ● running
+ ┃ claude + codex                      14:03
+   1217-0930                       ○ stopped
+   codex                               09:30
+
+ ╭───────╮ ╭─────────╮ ╭──────╮ ╭──────╮
+ │ + new │ │ refresh │ │ stop │ │ quit │
+ ╰───────╯ ╰─────────╯ ╰──────╯ ╰──────╯
+ tap a session · ↑↓ enter · n new · q quit
+```
+
+Tap a session, or pick it with ↑↓ (or `j`/`k`) and Enter or its number 1 to 9, to attach as `spot attach` does;
+detaching (`Ctrl-] d`) brings you back to the list.
+`+ new` (`n`) asks for the repository, the harness and an optional name, and shows the commit the session starts from.
+`refresh` (`r`) reads the list again, `stop` (`s`) stops the VM like `spot down`, `wake` (`w`) starts it, and `quit` (`q`) leaves.
+Errors of what it ran show at the top.
+
+The VM's status comes from the Compute API.
+While the VM runs, spot reads the sessions over SSH and keeps a copy in `~/.config/spot/dash.json`;
+while it is stopped, the dash shows that copy, marked "sessions as of", without waking the VM.
+Attaching to a session wakes it.
+The repositories are the checkouts in which spot started or attached a session on this machine (`~/.config/spot/repos/`),
+those listed in `repos` in the config, and the current one.
+Sessions on dedicated VMs are not listed.
+
+Setting up the box:
+
+1. A Linux machine that stays on, with Go, git, and `gh` signed in (`gh auth login`), which gives the VM its GitHub token.
+   Build spot there like on the Mac (`go build -o ~/.local/bin/spot .`) and copy `~/.config/spot/config.json` from the Mac.
+2. Credentials. On a GCE VM in the spot project, let it run as `spot-cli` and store no key at all:
+   spot uses the application default credentials when they are `spot-cli`'s, and refuses any other account.
+
+   ```
+   gcloud compute instances create spot-box --zone=<zone> --machine-type=e2-small --project=$P \
+     --service-account=spot-cli@$P.iam.gserviceaccount.com --scopes=cloud-platform
+   ```
+
+   Reach it as you like, for example with Tailscale, or with a firewall rule of its own for its tag
+   (not `spot-ssh`, and not one of the default rules the setup deletes).
+   Anywhere else, `spot auth` stores a key as on the Mac, in a mode 600 file under `~/.config/spot/keyring/`.
+3. Clone your repositories into directories named as on the Mac:
+   spot tells repositories apart by their origin and the checkout's directory name, so `~/src/cosmo` on the box finds the sessions of `~/code/cosmo` on the Mac.
+   List them in `repos` in the config, or start one session in each.
+4. Make `spot dash` what the phone's connection runs: `RemoteCommand ~/.local/bin/spot dash` with `RequestTTY yes`
+   in the SSH config (Blink, Termux), a startup snippet in Termius, or `mosh box -- ~/.local/bin/spot dash`.
+
+A new session starts from the box's checkout, not the Mac's: push from the Mac and pull on the box first.
+The line "starts from" in the new-session screen shows which commit that is.
+
+Off the Mac, these do not work:
+
+- `spot sync-config` refuses to run, because it would replace the VM's harness settings with the box's.
+  A VM created from the box starts without them; run `spot sync-config` on the Mac.
+- iTerm2's splits, profile and notifications, Ctrl-V image paste from the clipboard, and cua-driver.
+- `spot open` forwards the port but opens no browser.
+- `spot-send` files land in the box's `~/Downloads/spot/`.
+
 ## Security
 
 Every connection between the Mac and the VM is SSH inside Google's IAP TCP tunnel (TLS), authenticated twice:
@@ -465,6 +535,8 @@ Nothing on the VM is reachable from the internet.
   and tmux sessions are addressed by exact name.
 - `spot run` stages its snapshot with git hooks and fsmonitor disabled.
   An `origin` URL with a token or password in it is refused instead of being stored in the VM's mirror.
+- Off the Mac (see From a phone), the key and the secrets are files under `~/.config/spot/keyring/` (directories mode 700, files mode 600),
+  readable by anything that runs as you there; on a GCE box spot can use the box's own `spot-cli` account instead, which any process on the box can use too.
 - Credentials on the VM: the GitHub token and the secrets (`spot secret`) live in RAM (`/run/spot`, gone on every stop).
   The secrets are Keychain items that spot creates (service `code-on-the-spot-secrets`, account `global` or the repository's name),
   read like the service account key.

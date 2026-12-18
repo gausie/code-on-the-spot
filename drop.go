@@ -334,7 +334,7 @@ func (a *App) upload(d dropTarget, path string) (string, error) {
 		}
 		return dir + "/" + name, nil
 	}
-	tar := exec.Command("tar", "--no-xattrs", "--no-mac-metadata", "-cf", "-", "-C", filepath.Dir(path), name)
+	tar := exec.Command("tar", append(tarNoMetadata(), "-cf", "-", "-C", filepath.Dir(path), name)...)
 	cmd := a.attached(d.ctl, fmt.Sprintf("mkdir -p %[1]s && tar -xf - -C %[1]s", shellQuote(dir)))
 	pipe, err := tar.StdoutPipe()
 	if err != nil {

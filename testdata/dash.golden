@@ -1,0 +1,24 @@
+ ◆ spot                             ● running
+ n4-standard-16 · europe-west4-a · idle 20m
+
+ COSMO ──────────────────────────────────────
+ ┃ fix-auth                        ● running 
+ ┃ claude + codex                      14:03 
+   1217-0930                       ○ stopped 
+   codex                               09:30 
+
+ GROUND-CONTROL ─────────────────────────────
+   rc-cleanup                       ◐ exited 
+   claude                             Dec 16 
+
+ EMPTY ──────────────────────────────────────
+   no sessions
+
+
+
+
+
+ ╭───────╮ ╭─────────╮ ╭──────╮ ╭──────╮
+ │ + new │ │ refresh │ │ stop │ │ quit │
+ ╰───────╯ ╰─────────╯ ╰──────╯ ╰──────╯
+ tap a session · ↑↓ enter · n new · q quit

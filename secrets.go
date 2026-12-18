@@ -15,8 +15,8 @@ import (
 	"golang.org/x/term"
 )
 
-// Secrets live in the login keychain as one generic password per scope, of
-// this service: a JSON object from environment variable name to value. The
+// Secrets live in the key store (the login Keychain on the Mac) as one item
+// per scope, of this service: a JSON object from environment variable name to value. The
 // scope is a repository's name, or globalScope for every session (repository
 // names always end in -<hex>, so they never clash with it). On every connect
 // spot writes them to RAM on the VM (/run/spot/env/<scope>, gone on every
@@ -42,7 +42,7 @@ func loadSecrets(scope string) (map[string]string, error) {
 	}
 	secrets := map[string]string{}
 	if err := json.Unmarshal(data, &secrets); err != nil {
-		return nil, fmt.Errorf("secrets of %s in the keychain: %w", scope, err)
+		return nil, fmt.Errorf("secrets of %s in the %s: %w", scope, keyStore, err)
 	}
 	return secrets, nil
 }
